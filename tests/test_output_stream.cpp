@@ -26,6 +26,7 @@ TEST(OutputStream, ArgumentParserRestoresFormatting)
     output.setf(std::ios::right, std::ios::adjustfield);
     output.fill('*');
     output.precision(3);
+    output.width(16);
     const std::ios::fmtflags flags = output.flags();
 
     parser.print_help(output);
@@ -33,6 +34,8 @@ TEST(OutputStream, ArgumentParserRestoresFormatting)
     EXPECT_EQ(output.flags(), flags);
     EXPECT_EQ(output.fill(), '*');
     EXPECT_EQ(output.precision(), 3);
+    EXPECT_EQ(output.width(), 16);
+    EXPECT_EQ(output.str().find("tool: description\n"), 0U);
 }
 
 TEST(OutputStream, ArgumentParserVersion)
@@ -41,9 +44,12 @@ TEST(OutputStream, ArgumentParserVersion)
     parser.set_version("1.2.3");
 
     std::ostringstream output;
+    output.fill('*');
+    output.width(16);
     parser.print_version(output);
 
     EXPECT_EQ(output.str(), "tool 1.2.3\n");
+    EXPECT_EQ(output.width(), 16);
 }
 
 TEST(OutputStream, SubCommandParserHelp)
@@ -67,6 +73,7 @@ TEST(OutputStream, SubCommandParserRestoresFormatting)
     output.setf(std::ios::right, std::ios::adjustfield);
     output.fill('*');
     output.precision(3);
+    output.width(16);
     const std::ios::fmtflags flags = output.flags();
 
     parser.print_help(output);
@@ -74,6 +81,36 @@ TEST(OutputStream, SubCommandParserRestoresFormatting)
     EXPECT_EQ(output.flags(), flags);
     EXPECT_EQ(output.fill(), '*');
     EXPECT_EQ(output.precision(), 3);
+    EXPECT_EQ(output.width(), 16);
+    EXPECT_EQ(output.str().find("tool: description\n"), 0U);
+}
+
+TEST(OutputStream, SubcommandHelpRestoresWidth)
+{
+    SubCommandParser parser("tool", "description");
+    parser.add_subcommand("run", "run a task", [](ArgumentOptions&) { return 0; });
+
+    std::ostringstream output;
+    output.fill('*');
+    output.width(16);
+    parser.print_subcommand_help("run", output);
+
+    EXPECT_EQ(output.str().find("tool run: run a task\n"), 0U);
+    EXPECT_EQ(output.width(), 16);
+}
+
+TEST(OutputStream, SubCommandParserVersion)
+{
+    SubCommandParser parser("tool", "description");
+    parser.set_version("1.2.3");
+
+    std::ostringstream output;
+    output.fill('*');
+    output.width(16);
+    parser.print_version(output);
+
+    EXPECT_EQ(output.str(), "tool 1.2.3\n");
+    EXPECT_EQ(output.width(), 16);
 }
 
 TEST(ParseResult, ArgumentParserBooleanContract)

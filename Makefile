@@ -1,49 +1,72 @@
-CXX          := g++
-CXXFLAGS     := -std=c++11 -Wall -Wextra -I.
-CXXFLAGS_TEST:= -std=c++11 -Wall -Wextra -I.
-GTEST_CFLAGS := $(shell pkg-config --cflags gtest)
-GTEST_LIBS   := $(shell pkg-config --libs gtest) -lgtest_main -pthread
+CXX                 ?= g++
+CXXFLAGS            ?= -Wall -Wextra
+CXXFLAGS_TEST       ?= $(CXXFLAGS)
+PKG_CONFIG          ?= pkg-config
+CMAKE               ?= cmake
+GTEST_CXX_STANDARD  ?= $(shell if $(PKG_CONFIG) --atleast-version=1.17.0 gtest_main; then echo c++17; else echo c++14; fi)
+GTEST_CFLAGS         = $(shell $(PKG_CONFIG) --cflags gtest_main)
+GTEST_LIBS           = $(shell $(PKG_CONFIG) --libs gtest_main) -pthread
 
-BUILD    := build
-TESTS    := $(BUILD)/test_argument_parser $(BUILD)/test_subcommand_parser \
-	$(BUILD)/test_output_stream $(BUILD)/test_include_both $(BUILD)/test_include_both_reverse
-EXAMPLES := $(BUILD)/example1 $(BUILD)/example2
+BUILD ?= build/make
 
-.PHONY: all examples test clean
+# Escape rule paths for Make. Quote the original BUILD path in recipes.
+empty :=
+space := $(empty) $(empty)
+build_dir := $(subst $(space),\$(space),$(BUILD))
+
+GTEST_NAMES   := test_argument_parser test_subcommand_parser test_output_stream
+SMOKE_NAMES   := test_include_both test_include_both_reverse test_registration_failures
+TEST_NAMES    := $(GTEST_NAMES) $(SMOKE_NAMES)
+EXAMPLE_NAMES := example1 example2
+
+GTEST_TESTS       := $(addprefix $(build_dir)/,$(GTEST_NAMES))
+SMOKE_TESTS       := $(addprefix $(build_dir)/,$(SMOKE_NAMES))
+TESTS             := $(GTEST_TESTS) $(SMOKE_TESTS)
+EXAMPLES          := $(addprefix $(build_dir)/,$(EXAMPLE_NAMES))
+ARGUMENT_HEADER   := $(build_dir)/standalone/example1/ArgumentParser.h
+SUBCOMMAND_HEADER := $(build_dir)/standalone/example2/SubCommandParser.h
+DEPFILES          := $(addprefix $(build_dir)/,$(addsuffix .d,$(TEST_NAMES) $(EXAMPLE_NAMES)))
+
+.PHONY: all examples test check-shared-headers clean
 
 all: $(TESTS) $(EXAMPLES)
 
 examples: $(EXAMPLES)
 
-$(BUILD):
-	mkdir -p $(BUILD)
+$(build_dir):
+	mkdir -p "$(BUILD)"
 
-$(BUILD)/test_argument_parser: tests/test_argument_parser.cpp ArgumentParser.h | $(BUILD)
-	$(CXX) $(CXXFLAGS_TEST) $(GTEST_CFLAGS) -o $@ $< $(GTEST_LIBS)
+# Explicit source rules preserve paths containing spaces.
+define program_source
+$(build_dir)/$(1): tests/$(1).cpp Makefile | $(build_dir)
+endef
+$(foreach program,$(TEST_NAMES) $(EXAMPLE_NAMES),$(eval $(call program_source,$(program))))
 
-$(BUILD)/test_subcommand_parser: tests/test_subcommand_parser.cpp SubCommandParser.h | $(BUILD)
-	$(CXX) $(CXXFLAGS_TEST) $(GTEST_CFLAGS) -o $@ $< $(GTEST_LIBS)
+$(GTEST_TESTS):
+	$(CXX) $(CPPFLAGS) -I. -std=$(GTEST_CXX_STANDARD) $(CXXFLAGS_TEST) $(GTEST_CFLAGS) -MMD -MP -MF "$@.d" -MQ "$@" $(LDFLAGS) -o "$@" "$<" $(GTEST_LIBS) $(LDLIBS)
 
-$(BUILD)/test_output_stream: tests/test_output_stream.cpp ArgumentParser.h SubCommandParser.h | $(BUILD)
-	$(CXX) $(CXXFLAGS_TEST) $(GTEST_CFLAGS) -o $@ $< $(GTEST_LIBS)
+$(SMOKE_TESTS):
+	$(CXX) $(CPPFLAGS) -I. -std=c++11 $(CXXFLAGS) -MMD -MP -MF "$@.d" -MQ "$@" $(LDFLAGS) -o "$@" "$<" $(LDLIBS)
 
-$(BUILD)/test_include_both: tests/test_include_both.cpp ArgumentParser.h SubCommandParser.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $<
+$(ARGUMENT_HEADER): ArgumentParser.h
+$(SUBCOMMAND_HEADER): SubCommandParser.h
+$(ARGUMENT_HEADER) $(SUBCOMMAND_HEADER):
+	mkdir -p "$$(dirname "$@")"
+	cp "$<" "$@"
 
-$(BUILD)/test_include_both_reverse: tests/test_include_both_reverse.cpp ArgumentParser.h SubCommandParser.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $<
+$(EXAMPLES):
+	$(CXX) -I"$(BUILD)/standalone/$$(basename "$@")" $(CPPFLAGS) -std=c++11 $(CXXFLAGS) -MMD -MP -MF "$@.d" -MQ "$@" $(LDFLAGS) -o "$@" "$<" $(LDLIBS)
+$(build_dir)/example1: $(ARGUMENT_HEADER)
+$(build_dir)/example2: $(SUBCOMMAND_HEADER)
 
-$(BUILD)/example1: tests/example1.cpp ArgumentParser.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $<
+check-shared-headers:
+	$(CMAKE) -P cmake/VerifySharedHeaders.cmake
 
-$(BUILD)/example2: tests/example2.cpp SubCommandParser.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ $<
-
-test: $(TESTS)
-	@$(BUILD)/test_argument_parser
-	@$(BUILD)/test_subcommand_parser
-	@$(BUILD)/test_include_both
-	@$(BUILD)/test_include_both_reverse
+test: check-shared-headers $(TESTS) $(EXAMPLES)
+	@set -e; for executable in $(TEST_NAMES); do "$(BUILD)/$$executable"; done
+	@set -e; for example in $(EXAMPLE_NAMES); do "$(BUILD)/$$example" --help >/dev/null; done
 
 clean:
-	rm -rf $(BUILD)
+	rm -rf -- "$(BUILD)"
+
+-include $(DEPFILES)

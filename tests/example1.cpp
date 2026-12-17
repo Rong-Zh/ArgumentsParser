@@ -7,6 +7,7 @@
  * @Description:
  */
 #include "ArgumentParser.h"
+#include <exception>
 #include <iostream>
 
 int main(int argc, char *argv[])
@@ -62,8 +63,16 @@ int main(int argc, char *argv[])
 
     parser.footnote("Maintainer: RongZh, Email: xxxxxxxxxx@google.com");
 
-    if (!parser.parse_args(argc, argv))
-        return 0;
+    try
+    {
+        if (!parser.parse_args(argc, argv))
+            return 0;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "Error: " << error.what() << '\n';
+        return 1;
+    }
 
     // Retrieve all argument values
     int age = parser.get<int>("age");

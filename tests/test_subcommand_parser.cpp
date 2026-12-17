@@ -1,5 +1,7 @@
 #include "SubCommandParser.h"
 #include <gtest/gtest.h>
+#include <cmath>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -147,6 +149,21 @@ TEST(SubCommand, OptionalNoDefault)
     EXPECT_NO_THROW(p.add_optional<std::string>('H', "host", "host address"));
 }
 
+TEST(SubCommand, AcceptsTypedZeroAndParsesBooleanTextDefaults)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_optional<double>("threshold", "threshold", 0);
+    options.add_optional<bool>("enabled", "enabled", "false");
+    EXPECT_THROW(options.add_optional<bool>("broken", "broken", "maybe"), std::runtime_error);
+    EXPECT_FALSE(options.exists("broken"));
+
+    Args args({"tool", "run"});
+    ASSERT_TRUE(cmd.parse_args(args.argc(), args.argv()));
+    EXPECT_DOUBLE_EQ(options.get<double>("threshold"), 0.0);
+    EXPECT_FALSE(options.get<bool>("enabled"));
+}
+
 TEST(SubCommand, VersionArgumentCanBeRegistered)
 {
     SubCommandParser cmd("tool", "tool");
@@ -196,6 +213,92 @@ TEST(SubCommand, HelpReturnsWithoutExecutingCommand)
     EXPECT_FALSE(called);
 }
 
+TEST(SubCommand, RecognizesEveryHelpOption)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 7; });
+    options.add_help();
+    options.add_help('H', "manual");
+
+    for (const char* option : {"-h", "--help", "-H", "--manual"})
+    {
+        SCOPED_TRACE(option);
+        Args args({"tool", "run", option});
+        bool ready = false;
+        testing::internal::CaptureStdout();
+        EXPECT_NO_THROW(ready = cmd.parse_args(args.argc(), args.argv()));
+        const std::string output = testing::internal::GetCapturedStdout();
+        EXPECT_FALSE(ready);
+        EXPECT_NE(output.find("Usage:"), std::string::npos);
+        EXPECT_EQ(cmd.execute(), 0);
+    }
+}
+
+TEST(SubCommand, HelpShowsRegisteredDefault)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_optional<int>("limit", "limit", 10);
+    Args args({"tool", "run", "--limit", "99"});
+    ASSERT_TRUE(cmd.parse_args(args.argc(), args.argv()));
+
+    std::ostringstream help;
+    cmd.print_subcommand_help("run", help);
+    EXPECT_NE(help.str().find("(default: 10)"), std::string::npos);
+    EXPECT_EQ(options.get<int>("limit"), 99);
+}
+
+TEST(SubCommand, HelpShowsBothFootnotesAndPositionalDeprecation)
+{
+    SubCommandParser cmd("tool", "tool");
+    cmd.footnote("Global usage notes.");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.footnote("Run usage notes.");
+    options.add_positional<std::string>("legacy", "retired input");
+    ASSERT_TRUE(options.deprecate("legacy"));
+
+    std::ostringstream help;
+    cmd.print_subcommand_help("run", help);
+    const std::string text = help.str();
+    EXPECT_NE(text.find("Global usage notes."), std::string::npos);
+    EXPECT_NE(text.find("Run usage notes."), std::string::npos);
+    EXPECT_NE(text.find("[Deprecated] retired input"), std::string::npos);
+}
+
+TEST(SubCommand, BuiltinHelpRejectsExtraArguments)
+{
+    SubCommandParser cmd("tool", "tool");
+    cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    Args args({"tool", "help", "run", "extra"});
+
+    testing::internal::CaptureStdout();
+    EXPECT_THROW((void)cmd.parse_args(args.argc(), args.argv()), std::runtime_error);
+    const std::string output = testing::internal::GetCapturedStdout();
+    EXPECT_TRUE(output.empty());
+}
+
+TEST(SubCommand, AutomaticHelpResetsPreviouslyParsedOptions)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_optional<int>("limit", "limit", 10);
+    options.add_help();
+
+    Args args({"tool", "run", "--limit", "99"});
+    ASSERT_TRUE(cmd.parse_args(args.argc(), args.argv()));
+    ASSERT_TRUE(options.was_set("limit"));
+
+    Args empty({"tool", "run"});
+    bool ready = false;
+    testing::internal::CaptureStdout();
+    EXPECT_NO_THROW(ready = cmd.parse_args(empty.argc(), empty.argv()));
+    const std::string output = testing::internal::GetCapturedStdout();
+    EXPECT_FALSE(ready);
+    EXPECT_NE(output.find("Usage:"), std::string::npos);
+    EXPECT_FALSE(options.was_set("limit"));
+    EXPECT_EQ(options.get<int>("limit"), 10);
+}
+
 TEST(SubCommand, BasicInvocation)
 {
     s_sub_result = -9999;
@@ -207,6 +310,33 @@ TEST(SubCommand, BasicInvocation)
     (void)cmd.parse_args(a.argc(), a.argv());
     cmd.execute();
     EXPECT_EQ(s_sub_result, 10);
+}
+
+TEST(SubCommand, ResolvesSingleCharacterPositionalNames)
+{
+    SubCommandParser command("tool", "tool");
+    auto& options = command.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_positional<std::string>("x", "first");
+    options.add_positional<std::string>("y", "second");
+    options.add_flag('x', "execute", "execute");
+    options.add_flag('v', "verbose", "verbose");
+    Args args({"tool", "run", "-x", "-v", "first", "second"});
+    ASSERT_TRUE(command.parse_args(args.argc(), args.argv()));
+
+    EXPECT_EQ(options.get<std::string>("x"), "first");
+    EXPECT_EQ(options.get<std::string>("y"), "second");
+    EXPECT_TRUE(options.get<bool>('x'));
+    EXPECT_TRUE(options.get<bool>("v"));
+    EXPECT_THROW(options.get<std::string>('y'), std::runtime_error);
+    try
+    {
+        (void)options.get<int>("x");
+        FAIL() << "Expected a type mismatch";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_STREQ(error.what(), "Type mismatch for positional argument 'x': expected int, got string.");
+    }
 }
 
 TEST(SubCommand, UnknownSubcommandThrows)
@@ -377,6 +507,38 @@ TEST(SubCommandEdgeCases, ConversionErrorContainsArgumentContext)
     }
 }
 
+TEST(SubCommandEdgeCases, VariadicPositionalErrorUsesRegisteredName)
+{
+    SubCommandParser cmd("tool", "tool");
+    ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
+    p.add_positional_variadic<int>("counts", "counts");
+    Args args({"tool", "run", "1", "abc"});
+    try
+    {
+        (void)cmd.parse_args(args.argc(), args.argv());
+        FAIL() << "Expected parse failure";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_STREQ(error.what(), "Invalid value 'abc' for argument 'counts': expected int[].");
+    }
+}
+
+TEST(SubCommandEdgeCases, RejectsFloatingPointUnderflowToZero)
+{
+    SubCommandParser cmd("tool", "tool");
+    ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
+    p.add_optional<float>("ratio", "ratio", 0.5f);
+
+    Args underflow({"tool", "run", "--ratio=-1e-100"});
+    EXPECT_THROW((void)cmd.parse_args(underflow.argc(), underflow.argv()), std::runtime_error);
+
+    Args zero({"tool", "run", "--ratio=-.0e-100"});
+    ASSERT_TRUE(cmd.parse_args(zero.argc(), zero.argv()));
+    EXPECT_TRUE(std::signbit(p.get<float>("ratio")));
+    EXPECT_EQ(p.get<float>("ratio"), 0.0f);
+}
+
 TEST(SubCommandEdgeCases, MissingNumericValueBeforeRegisteredOption)
 {
     SubCommandParser cmd("tool", "tool");
@@ -416,13 +578,147 @@ TEST(SubCommandEdgeCases, HelpLikeValueIsNotSpecial)
     EXPECT_EQ(p.get<std::string>("output"), "--help");
 }
 
+TEST(SubCommandEdgeCases, PreservesOptionTerminatorWhenExpectingString)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_optional<std::string>("output", "output");
+    options.add_flag('v', "verbose", "verbose");
+    options.add_positional_variadic<std::string>("files", "input files");
+
+    Args missing({"tool", "run", "--output", "--", "--verbose", "reads.bam"});
+    try
+    {
+        (void)cmd.parse_args(missing.argc(), missing.argv());
+        FAIL() << "Expected missing value failure";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_NE(std::string(error.what()).find("requires a value"), std::string::npos);
+    }
+
+    Args literal({"tool", "run", "--output=--", "--", "--verbose", "reads.bam"});
+    ASSERT_TRUE(cmd.parse_args(literal.argc(), literal.argv()));
+    EXPECT_EQ(options.get<std::string>("output"), "--");
+    EXPECT_FALSE(options.get<bool>("verbose"));
+    EXPECT_EQ(options.get<std::vector<std::string>>("files"), (std::vector<std::string>{"--verbose", "reads.bam"}));
+}
+
+TEST(SubCommandRegistration, RejectsDeprecatingRequiredArgument)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_required<int>('c', "count", "count");
+
+    EXPECT_THROW(options.deprecate("count"), std::runtime_error);
+    EXPECT_THROW(options.deprecate('c'), std::runtime_error);
+
+    Args args({"tool", "run", "-c", "3"});
+    ASSERT_TRUE(cmd.parse_args(args.argc(), args.argv()));
+    EXPECT_EQ(options.get<int>("count"), 3);
+}
+
+TEST(SubCommandRegistration, DeprecatedPositionalMustRemainLast)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_positional<std::string>("input", "input");
+    options.add_positional<std::string>("legacy", "legacy");
+
+    EXPECT_THROW(options.deprecate("input"), std::runtime_error);
+    ASSERT_TRUE(options.deprecate("legacy"));
+    EXPECT_THROW(options.add_positional<std::string>("output", "output"), std::runtime_error);
+    EXPECT_FALSE(options.exists("output"));
+
+    Args args({"tool", "run", "reads.bam"});
+    ASSERT_TRUE(cmd.parse_args(args.argc(), args.argv()));
+    EXPECT_EQ(options.get<std::string>("input"), "reads.bam");
+}
+
 TEST(SubCommandRegistration, RejectsInvalidOptionNames)
 {
     ArgumentOptions p;
     EXPECT_THROW(p.add_flag('-', "bad", "bad"), std::runtime_error);
+    EXPECT_THROW(p.add_flag('1', "once", "digit alias"), std::runtime_error);
+    EXPECT_THROW(p.add_flag('.', "decimal", "decimal alias"), std::runtime_error);
+    EXPECT_THROW(p.add_flag('x', "x", "bad"), std::runtime_error);
+    EXPECT_THROW(p.add_required<int>("n", "bad"), std::runtime_error);
+    EXPECT_NO_THROW(p.add_flag('x', "execute", "valid"));
+    SubCommandParser cmd("tool", "tool");
+    EXPECT_THROW(cmd.add_version('V', "v"), std::runtime_error);
     EXPECT_THROW(p.add_flag("bad=name", "bad"), std::runtime_error);
     EXPECT_THROW(p.add_flag("--bad", "bad"), std::runtime_error);
     EXPECT_THROW(p.add_flag("bad name", "bad"), std::runtime_error);
+    EXPECT_THROW(p.add_flag(u8"\u00e9", "single character"), std::runtime_error);
+    EXPECT_THROW(p.add_flag("bad\x01", "control character"), std::runtime_error);
+    EXPECT_NO_THROW(p.add_flag(u8"\u8f93\u51fa", "valid flag"));
+}
+
+TEST(SubCommandRegistration, RejectsEmbeddedNullInLongOptionName)
+{
+    ArgumentOptions options;
+    const std::string name("work\0tail", 9);
+    EXPECT_THROW(options.add_flag('w', name, "work"), std::runtime_error);
+    EXPECT_FALSE(options.exists(name));
+    EXPECT_NO_THROW(options.add_flag('w', "work", "work"));
+}
+
+TEST(SubCommandRegistration, RejectsIncompatibleTypes)
+{
+    struct TestOptions : ArgumentOptions
+    {
+        using ArgumentOptions::add_argument;
+    };
+    TestOptions options;
+    EXPECT_THROW(options.add_argument<int>('f', "flag", ArgType::Flag, "flag"), std::runtime_error);
+    EXPECT_THROW(options.add_argument<int>('n', "number", ArgType::Option, "number",
+                                           Expected<int>(), false, false, true),
+                 std::runtime_error);
+    EXPECT_NO_THROW(options.add_flag('f', "flag", "flag"));
+    EXPECT_NO_THROW(options.add_repeatable<int>('n', "number", "number"));
+}
+
+TEST(SubCommandRegistration, RejectsConstraintsWithoutAllowedValues)
+{
+    ArgumentOptions options;
+    const Range<int> reversed(5, 3);
+    const Choices<int> empty{};
+    EXPECT_THROW((options.add_optional<int, Range<int>>("score", "score", Expected<int>(), reversed)),
+                 std::runtime_error);
+    EXPECT_THROW((options.add_optional<int, Choices<int>>("mode", "mode", Expected<int>(), empty)),
+                 std::runtime_error);
+    EXPECT_NO_THROW((options.add_optional<int, Range<int>>("score", "score", Expected<int>(), Range<int>(3, 3))));
+}
+
+TEST(SubCommandRegistration, FloatingConstraintsRequireAnAvailableFiniteValue)
+{
+    ArgumentOptions options;
+    const float infinity = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    EXPECT_THROW((options.add_optional<float, Choices<float>>("invalid-choice", "choice", {},
+                                                              Choices<float>{{nan, -infinity}})),
+                 std::runtime_error);
+    EXPECT_THROW((options.add_optional<float, Range<float>>("negative-infinity", "range", {},
+                                                            Range<float>(-infinity, -infinity))),
+                 std::runtime_error);
+    EXPECT_NO_THROW((options.add_optional<float, Range<float>>("unbounded", "range", {},
+                                                               Range<float>(-infinity, infinity, BoundType::Open))));
+}
+
+TEST(SubCommandRegistration, AdjacentFloatingPointRangeRequiresAClosedBound)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    const double upper = std::nextafter(1.0, 2.0);
+    EXPECT_THROW((options.add_optional<double, Range<double>>(
+                     "empty", "empty", Expected<double>(), Range<double>(1.0, upper, BoundType::Open))),
+                 std::runtime_error);
+
+    options.add_optional<double, Range<double>>("limit", "limit", upper,
+                                                Range<double>(1.0, upper, BoundType::LeftOpen));
+    Args args({"tool", "run"});
+    ASSERT_TRUE(cmd.parse_args(args.argc(), args.argv()));
+    EXPECT_EQ(options.get<double>("limit"), upper);
 }
 
 TEST(SubCommandRegistration, RejectsInvalidCommandNames)
@@ -520,6 +816,107 @@ TEST(SubCommandParse, DuplicateFlagThrows)
     p.add_flag('v', "verbose", "verbose");
     Args a({"tool", "run", "-v", "--verbose"});
     EXPECT_THROW((void)cmd.parse_args(a.argc(), a.argv()), std::runtime_error);
+}
+
+TEST(SubCommandParse, PositionalNamesAreNotOptions)
+{
+    SubCommandParser cmd("tool", "tool");
+    ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
+    p.add_positional<std::string>("input", "input", true);
+    p.add_positional_variadic<std::string>("files", "files");
+
+    Args named({"tool", "run", "--input=first", "second"});
+    EXPECT_THROW((void)cmd.parse_args(named.argc(), named.argv()), std::runtime_error);
+    Args separated({"tool", "run", "--input", "first"});
+    EXPECT_THROW((void)cmd.parse_args(separated.argc(), separated.argv()), std::runtime_error);
+    Args named_variadic({"tool", "run", "first", "--files=second"});
+    EXPECT_THROW((void)cmd.parse_args(named_variadic.argc(), named_variadic.argv()), std::runtime_error);
+
+    Args literal({"tool", "run", "--", "--input=first", "--files=second"});
+    ASSERT_TRUE(cmd.parse_args(literal.argc(), literal.argv()));
+    EXPECT_EQ(p.get<std::string>("input"), "--input=first");
+    EXPECT_EQ(p.get<std::vector<std::string>>("files"), (std::vector<std::string>{"--files=second"}));
+}
+
+TEST(SubCommandEdgeCases, PositionalNameIsNotARegisteredValueBoundary)
+{
+    SubCommandParser cmd("tool", "tool");
+    ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
+    p.add_optional<int>('p', "port", "port", 80);
+    p.add_positional<std::string>("input", "input");
+    Args a({"tool", "run", "--port", "--input"});
+    try
+    {
+        (void)cmd.parse_args(a.argc(), a.argv());
+        FAIL() << "Expected invalid value failure";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_EQ(std::string(error.what()), "Invalid value '--input' for argument '--port': expected int.");
+    }
+}
+
+TEST(SubCommandRegistration, PositionalCannotHaveShortOption)
+{
+    struct TestOptions : ArgumentOptions
+    {
+        using ArgumentOptions::add_argument;
+    };
+    TestOptions p;
+    EXPECT_THROW(p.add_argument<std::string>('i', "input", ArgType::Positional, "input"), std::runtime_error);
+    EXPECT_NO_THROW(p.add_positional<std::string>("input", "input"));
+    p.add_flag('i', "output", "output flag");
+    for (const char short_opt : {'i', 'j'})
+    {
+        try
+        {
+            p.add_argument<std::string>(short_opt, "input", ArgType::Positional, "input");
+            FAIL() << "Expected positional registration to fail";
+        }
+        catch (const std::runtime_error& error)
+        {
+            const char* expected = short_opt == 'i' ? "Short option 'i' already exists."
+                                                    : "Long option 'input' already exists.";
+            EXPECT_STREQ(error.what(), expected);
+        }
+    }
+}
+
+TEST(SubCommandParse, DeprecatedAliasesAreRejected)
+{
+    SubCommandParser cmd("tool", "tool");
+    ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
+    p.add_optional<int>('p', "port", "port", 80);
+    p.add_flag('q', "quiet", "quiet");
+    p.add_flag('v', "verbose", "verbose");
+    p.add_positional<std::string>("input", "input");
+    ASSERT_TRUE(p.deprecate("port"));
+    ASSERT_TRUE(p.deprecate('v'));
+    ASSERT_TRUE(p.deprecate("input"));
+
+    const auto rejects = [&](std::vector<std::string> values, const std::string& name) {
+        Args args(std::move(values));
+        try
+        {
+            (void)cmd.parse_args(args.argc(), args.argv());
+            FAIL() << "Expected deprecated argument failure";
+        }
+        catch (const std::runtime_error& error)
+        {
+            EXPECT_EQ(std::string(error.what()), "Argument '" + name + "' is deprecated and cannot be used.");
+        }
+    };
+
+    rejects({"tool", "run", "--port=9000"}, "--port");
+    rejects({"tool", "run", "-p", "9000"}, "--port");
+    rejects({"tool", "run", "-p9000"}, "--port");
+    rejects({"tool", "run", "-v"}, "--verbose");
+    rejects({"tool", "run", "-qv"}, "--verbose");
+    rejects({"tool", "run", "--", "file.txt"}, "input");
+
+    Args valid({"tool", "run", "-q"});
+    ASSERT_TRUE(cmd.parse_args(valid.argc(), valid.argv()));
+    EXPECT_TRUE(p.get<bool>("quiet"));
 }
 
 int main(int argc, char **argv)

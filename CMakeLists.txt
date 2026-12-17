@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.14)
 
 project(ArgumentsParser LANGUAGES CXX)
 
+include(GNUInstallDirs)
+
 option(ARGUMENTS_PARSER_BUILD_TESTS "Build ArgumentsParser tests" OFF)
 option(ARGUMENTS_PARSER_BUILD_EXAMPLES "Build ArgumentsParser examples" OFF)
 option(ARGUMENTS_PARSER_WARNINGS_AS_ERRORS "Treat compiler warnings as errors" OFF)
@@ -12,7 +14,7 @@ add_library(ArgumentsParser::ArgumentsParser ALIAS ArgumentsParser)
 target_compile_features(ArgumentsParser INTERFACE cxx_std_11)
 target_include_directories(ArgumentsParser INTERFACE
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
-    $<INSTALL_INTERFACE:include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 
 function(arguments_parser_enable_warnings target)
@@ -29,19 +31,32 @@ function(arguments_parser_enable_warnings target)
     endif()
 endfunction()
 
-if(ARGUMENTS_PARSER_BUILD_EXAMPLES)
-    add_executable(arguments_parser_example tests/example1.cpp)
-    target_link_libraries(arguments_parser_example PRIVATE ArgumentsParser::ArgumentsParser)
-    arguments_parser_enable_warnings(arguments_parser_example)
-
-    add_executable(subcommand_parser_example tests/example2.cpp)
-    target_link_libraries(subcommand_parser_example PRIVATE ArgumentsParser::ArgumentsParser)
-    arguments_parser_enable_warnings(subcommand_parser_example)
-endif()
-
 if(ARGUMENTS_PARSER_BUILD_TESTS)
     include(CTest)
-    find_package(GTest REQUIRED)
+endif()
+
+if(ARGUMENTS_PARSER_BUILD_EXAMPLES OR (ARGUMENTS_PARSER_BUILD_TESTS AND BUILD_TESTING))
+    function(arguments_parser_add_standalone_example target source header)
+        set(include_dir "${CMAKE_CURRENT_BINARY_DIR}/standalone/${target}")
+        configure_file("${header}" "${include_dir}/${header}" COPYONLY)
+        add_executable(${target} "${source}")
+        target_include_directories(${target} PRIVATE "${include_dir}")
+        set_target_properties(${target} PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        arguments_parser_enable_warnings(${target})
+    endfunction()
+
+    arguments_parser_add_standalone_example(arguments_parser_example tests/example1.cpp ArgumentParser.h)
+    arguments_parser_add_standalone_example(subcommand_parser_example tests/example2.cpp SubCommandParser.h)
+endif()
+
+if(ARGUMENTS_PARSER_BUILD_TESTS AND BUILD_TESTING)
+    find_package(GTest CONFIG REQUIRED)
+
+    add_test(NAME test_include_argument_only COMMAND arguments_parser_example --help)
+    add_test(NAME test_include_subcommand_only COMMAND subcommand_parser_example --help)
+
+    add_test(NAME test_shared_definitions
+        COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/VerifySharedHeaders.cmake")
 
     function(arguments_parser_add_test name source)
         add_executable(${name} ${source})
@@ -54,18 +69,19 @@ if(ARGUMENTS_PARSER_BUILD_TESTS)
     arguments_parser_add_test(test_subcommand_parser tests/test_subcommand_parser.cpp)
     arguments_parser_add_test(test_output_stream tests/test_output_stream.cpp)
 
-    add_executable(test_include_both tests/test_include_both.cpp)
-    target_link_libraries(test_include_both PRIVATE ArgumentsParser::ArgumentsParser)
-    arguments_parser_enable_warnings(test_include_both)
-    add_test(NAME test_include_both COMMAND test_include_both)
+    function(arguments_parser_add_smoke_test name)
+        add_executable(${name} tests/${name}.cpp)
+        target_link_libraries(${name} PRIVATE ArgumentsParser::ArgumentsParser)
+        set_target_properties(${name} PROPERTIES CXX_STANDARD 11 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO)
+        arguments_parser_enable_warnings(${name})
+        add_test(NAME ${name} COMMAND ${name})
+    endfunction()
 
-    add_executable(test_include_both_reverse tests/test_include_both_reverse.cpp)
-    target_link_libraries(test_include_both_reverse PRIVATE ArgumentsParser::ArgumentsParser)
-    arguments_parser_enable_warnings(test_include_both_reverse)
-    add_test(NAME test_include_both_reverse COMMAND test_include_both_reverse)
+    arguments_parser_add_smoke_test(test_include_both)
+    arguments_parser_add_smoke_test(test_include_both_reverse)
+    arguments_parser_add_smoke_test(test_registration_failures)
 endif()
 
-include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 install(
@@ -75,6 +91,10 @@ install(
 install(
     FILES ArgumentParser.h SubCommandParser.h
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+)
+install(
+    FILES LICENSE
+    DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/ArgumentsParser
 )
 install(
     EXPORT ArgumentsParserTargets

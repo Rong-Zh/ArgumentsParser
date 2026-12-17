@@ -28,7 +28,9 @@ A lightweight, header-only C++11 command-line argument parsing library with supp
 
 ## Installation
 
-This is a header-only library. Simply include the headers in your project:
+Each header works on its own. Copy `ArgumentParser.h` for basic argument parsing
+or `SubCommandParser.h` for subcommand support. Include both headers when
+using both parsers.
 
 ```cpp
 #include "ArgumentParser.h"      // For simple argument parsing
@@ -41,6 +43,8 @@ This is a header-only library. Simply include the headers in your project:
 
 ```cpp
 #include "ArgumentParser.h"
+#include <cstdlib>
+#include <exception>
 #include <iostream>
 
 int main(int argc, char *argv[])
@@ -63,9 +67,18 @@ int main(int argc, char *argv[])
     parser.add_positional<std::string>("output", "Output file");
     // Add help
     parser.add_help('h', "help", "Show help message");
-    
-    if (!parser.parse_args(argc, argv))
-        return EXIT_SUCCESS;
+
+    try
+    {
+        if (!parser.parse_args(argc, argv))
+            return EXIT_SUCCESS;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "Error: " << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
+
     int number = parser.get<int>("number");
     std::string name = parser.get<std::string>("name");
     bool verbose = parser.get<bool>("verbose");
@@ -91,6 +104,8 @@ myapp -h                                         # Show help
 
 ```cpp
 #include "SubCommandParser.h"
+#include <cstdlib>
+#include <exception>
 #include <iostream>
 
 int main(int argc, char *argv[])
@@ -122,10 +137,17 @@ int main(int argc, char *argv[])
     mul_parser.add_required<int>('b', "second", "Second number");
     mul_parser.add_help();
 
-    if (!app.parse_args(argc, argv))
-        return EXIT_SUCCESS;
-    
-    return app.execute();  // Executes the selected subcommand
+    try
+    {
+        if (!app.parse_args(argc, argv))
+            return EXIT_SUCCESS;
+        return app.execute();
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "Error: " << error.what() << '\n';
+        return EXIT_FAILURE;
+    }
 }
 ```
 
@@ -233,7 +255,8 @@ if (input_file.exists()) {
 }
 ```
 
-`File` stores the path. Call `exists()` explicitly when file existence validation is required.
+`File` stores the path. Call `exists()` explicitly to check whether the path exists.
+The check uses filesystem metadata, so it does not open the file for reading.
 
 ### 3. Argument Deprecation
 ```cpp
@@ -261,6 +284,10 @@ parser.footnote("Maintainer: Your Name, Email: your@email.com");
 ```
 
 ### Long Options
+
+Long option names use valid UTF-8 and require at least two code points. Use a short
+option such as `-x` for a single ASCII letter. Control characters are rejected.
+
 ```bash
 --param=10      # Option with value (equals sign)
 --param 10      # Option with value (space-separated)
@@ -310,13 +337,28 @@ Maintainer: Your Name, Email: your@email.com
 ## Parsing Behavior
 
 - A single `-` is treated as a positional value, commonly used by applications to represent standard input or output.
-- `--` ends option parsing; every following token is positional.
+- `--` ends option parsing. Every following token is positional.
+  If an option still needs a value, parsing reports a missing value. Use `--name=--`
+  to pass `--` as a literal option value.
 - `--name=` passes an empty string explicitly.
+- Built-in numeric arguments use ASCII digits and `.` as the decimal point in every locale.
+  `.5` and `-.5` are valid for floating-point arguments. Comma decimals and full-width digits
+  produce a format error.
 - Boolean flags do not accept an inline value such as `--verbose=false`; use a typed boolean option when a value is required.
 - `parse_args()` returns `true` after normal parsing and `false` after handling help or version output.
 - Parsing errors throw without printing help automatically. Applications decide whether an error should be followed by `print_help()`.
-- Reusing a parser starts each parse from registered defaults.
-- Parsing errors are reported by throwing `std::runtime_error`. Only read argument values when `parse_args()` returns `true`; values are unspecified after a failed parse.
+- Each ordinary parse resets its registered arguments. A subcommand parse resets the selected command's
+  arguments, while other commands retain their own last parsed state. Help displays registered defaults.
+- A parser with a registered help option and no required arguments displays help when invoked without
+  arguments. The same rule applies to a selected subcommand and skips its callback.
+- `get("x")` first looks up the exact registered name, then falls back to the single-character
+  short option. String overloads of `exists()`, `was_set()`, and `deprecate()`
+  use exact registered names. Use a character such as `'x'` for explicit short-option access.
+- To migrate a required argument, change its registration before marking it deprecated.
+  `deprecate()` throws if the argument is still required. Only the final optional positional can
+  be deprecated. Registering another positional after it is an error.
+- Invalid command lines throw `std::runtime_error`. Allocation failures propagate as `std::bad_alloc`.
+  Only read argument values when `parse_args()` returns `true`.
 - A variadic positional argument must be the final positional argument.
 - Repeating a non-repeatable option is an error. Use `add_repeatable<T>` when multiple values are expected.
 - Pass `true` as the final argument to `add_positional`, `add_positional_variadic`, or `add_repeatable` to place it in the required arguments. Flags are always optional.
@@ -336,30 +378,47 @@ parser.print_version(std::cerr);
 
 ## Building and Testing
 
-ArgumentsParser is a header-only C++11 library.
+ArgumentsParser is a header-only C++11 library. CMake 3.14 or later
+can configure, test and install it with the following commands.
 
 ```bash
 cmake -S . -B build \
   -DARGUMENTS_PARSER_BUILD_TESTS=ON \
-  -DARGUMENTS_PARSER_BUILD_EXAMPLES=ON
+  -DARGUMENTS_PARSER_BUILD_EXAMPLES=ON \
+  -DCMAKE_INSTALL_PREFIX="$HOME/.local"
 cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+(cd build && ctest --output-on-failure)
+cmake --build build --target install
 ```
 
-Install the headers and CMake package:
+The tests require a locally installed GoogleTest CMake package. GoogleTest
+targets inherit the package's compiler standard. The standalone and
+include-order smoke tests compile under C++11. `ARGUMENTS_PARSER_BUILD_TESTS`
+enables these tests, subject to CTest's `BUILD_TESTING` switch.
 
-```bash
-cmake --install build --prefix "$HOME/.local"
-```
-
-Consumers can then use:
+A downstream CMake project can load and link the installed package.
 
 ```cmake
 find_package(ArgumentsParser CONFIG REQUIRED)
 target_link_libraries(my_app PRIVATE ArgumentsParser::ArgumentsParser)
 ```
 
-The original Makefile remains available:
+From the downstream project directory, configure CMake with the installation
+prefix used above.
+
+```bash
+cmake -S . -B build -DCMAKE_PREFIX_PATH="$HOME/.local"
+cmake --build build
+```
+
+The Makefile stores its outputs in `build/make`. `make test` uses `pkg-config`
+to find the locally installed `gtest_main` package. Tests default to C++14,
+or C++17 with GoogleTest 1.17 and later. Set `GTEST_CXX_STANDARD` if your
+GoogleTest package requires another standard. Example and smoke programs
+default to C++11. The test target compiles and runs both examples using
+isolated copies of their headers and uses local CMake to verify the shared
+definitions. You can set `CXX`, `CXXFLAGS`, and `BUILD` in the environment or on the command line.
+Set `CMAKE` to select the CMake executable used by `make test`.
 
 ```bash
 make test
@@ -377,3 +436,8 @@ ArgumentsParser/
 |   `-- example2.cpp       # Subcommand example
 `-- README.md              # This file
 ```
+
+## License
+
+ArgumentsParser is distributed under the [MIT License](LICENSE).
+Both standalone headers include the copyright and license notice.
