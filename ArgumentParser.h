@@ -256,6 +256,102 @@ std::string format_value(const std::vector<T>& value)
     return result;
 }
 
+template <typename T>
+struct TypeName
+{
+    static std::string name() { return typeid(T).name(); }
+};
+template <>
+struct TypeName<char>
+{
+    static std::string name() { return "char"; }
+};
+template <>
+struct TypeName<signed char>
+{
+    static std::string name() { return "signed char"; }
+};
+template <>
+struct TypeName<unsigned char>
+{
+    static std::string name() { return "unsigned char"; }
+};
+template <>
+struct TypeName<short>
+{
+    static std::string name() { return "short"; }
+};
+template <>
+struct TypeName<unsigned short>
+{
+    static std::string name() { return "unsigned short"; }
+};
+template <>
+struct TypeName<int>
+{
+    static std::string name() { return "int"; }
+};
+template <>
+struct TypeName<unsigned int>
+{
+    static std::string name() { return "unsigned int"; }
+};
+template <>
+struct TypeName<long>
+{
+    static std::string name() { return "long"; }
+};
+template <>
+struct TypeName<unsigned long>
+{
+    static std::string name() { return "unsigned long"; }
+};
+template <>
+struct TypeName<long long>
+{
+    static std::string name() { return "long long"; }
+};
+template <>
+struct TypeName<unsigned long long>
+{
+    static std::string name() { return "unsigned long long"; }
+};
+template <>
+struct TypeName<float>
+{
+    static std::string name() { return "float"; }
+};
+template <>
+struct TypeName<double>
+{
+    static std::string name() { return "double"; }
+};
+template <>
+struct TypeName<long double>
+{
+    static std::string name() { return "long double"; }
+};
+template <>
+struct TypeName<bool>
+{
+    static std::string name() { return "bool"; }
+};
+template <>
+struct TypeName<std::string>
+{
+    static std::string name() { return "string"; }
+};
+template <>
+struct TypeName<File>
+{
+    static std::string name() { return "file"; }
+};
+template <typename T>
+struct TypeName<std::vector<T>>
+{
+    static std::string name() { return TypeName<T>::name() + "[]"; }
+};
+
 class ArgumentBase
 {
   public:
@@ -314,14 +410,14 @@ T parse_value(const std::string& str)
     input.exceptions(std::ios::badbit);
 
     if (std::is_unsigned<T>::value && (input >> std::ws).peek() == '-')
-        throw std::runtime_error("Failed to parse negative string " + str + " as unsigned type " + typeid(T).name());
+        throw std::runtime_error("Failed to parse negative string " + str + " as " + TypeName<T>::name());
 
     T value;
     if ((input >> value) && (input >> std::ws).eof() &&
         !underflows_to_zero(str, value, std::is_floating_point<T>{}))
         return value;
 
-    throw std::runtime_error("Failed to parse string " + str + " as type " + typeid(T).name());
+    throw std::runtime_error("Failed to parse string " + str + " as type " + TypeName<T>::name());
 }
 
 template <>
@@ -390,47 +486,6 @@ struct is_appendable<std::deque<T, A>> : std::true_type
 template <typename T, typename A>
 struct is_appendable<std::list<T, A>> : std::true_type
 {
-};
-
-template <typename T>
-struct TypeName
-{
-    static std::string name() { return typeid(T).name(); }
-};
-template <>
-struct TypeName<int>
-{
-    static std::string name() { return "int"; }
-};
-template <>
-struct TypeName<float>
-{
-    static std::string name() { return "float"; }
-};
-template <>
-struct TypeName<double>
-{
-    static std::string name() { return "double"; }
-};
-template <>
-struct TypeName<bool>
-{
-    static std::string name() { return "bool"; }
-};
-template <>
-struct TypeName<std::string>
-{
-    static std::string name() { return "string"; }
-};
-template <>
-struct TypeName<File>
-{
-    static std::string name() { return "file"; }
-};
-template <typename T>
-struct TypeName<std::vector<T>>
-{
-    static std::string name() { return TypeName<T>::name() + "[]"; }
 };
 
 template <typename Derived, typename T>
@@ -1012,7 +1067,8 @@ T get_argument_value(ArgumentBase* argument, const std::string& key)
         throw std::runtime_error("Argument not found: " + key);
     if (argument->get_type() != typeid(T))
     {
-        const std::string types = "expected " + TypeName<T>::name() + ", got " + argument->display_type();
+        using ValueType = typename std::remove_cv<T>::type;
+        const std::string types = "expected " + TypeName<ValueType>::name() + ", got " + argument->display_type();
         if (is_positional_type(argument->arg_type))
             throw std::runtime_error("Type mismatch for positional argument '" + key + "': " + types + ".");
         throw std::runtime_error("Argument type mismatch: " + key + ", " + types);

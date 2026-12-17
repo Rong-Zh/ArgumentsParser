@@ -788,7 +788,15 @@ TEST(SubCommandParse, UnsignedRejectsNegativeValue)
     ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
     p.add_optional<unsigned int>('n', "number", "number", 0U);
     Args a({"tool", "run", "--number=-1"});
-    EXPECT_THROW((void)cmd.parse_args(a.argc(), a.argv()), std::runtime_error);
+    try
+    {
+        (void)cmd.parse_args(a.argc(), a.argv());
+        FAIL() << "Expected unsigned integer conversion to fail";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_STREQ(error.what(), "Invalid value '-1' for argument '--number': expected unsigned int.");
+    }
 }
 
 TEST(SubCommandParse, DuplicateOptionThrows)

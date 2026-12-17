@@ -1042,6 +1042,46 @@ TEST(ParseEdgeCases, ConversionErrorContainsArgumentContext)
     }
 }
 
+TEST(ParseEdgeCases, NumericTypesHaveReadableNames)
+{
+    ArgumentParser p("prog", "test");
+    p.add_optional<unsigned int>("threads", "worker count", 4U);
+    p.add_optional<long>("limit", "limit", 16L);
+    p.add_optional<long double>("scale", "scale", 0.5L);
+    p.add_repeatable<unsigned long long>("size", "size");
+
+    struct InvalidValue
+    {
+        const char* option;
+        const char* message;
+    };
+    const InvalidValue cases[] = {
+        {"--threads", "Invalid value 'abc' for argument '--threads': expected unsigned int."},
+        {"--limit", "Invalid value 'abc' for argument '--limit': expected long."},
+        {"--scale", "Invalid value 'abc' for argument '--scale': expected long double."},
+        {"--size", "Invalid value 'abc' for argument '--size': expected unsigned long long[]."}
+    };
+    for (const auto& test : cases)
+    {
+        Args args({"prog", test.option, "abc"});
+        try
+        {
+            (void)p.parse_args(args.argc(), args.argv());
+            FAIL() << "Expected parse failure for " << test.option;
+        }
+        catch (const std::runtime_error& error)
+        {
+            EXPECT_STREQ(error.what(), test.message);
+        }
+    }
+
+    std::ostringstream help;
+    p.print_help(help);
+    EXPECT_NE(help.str().find("unsigned int"), std::string::npos);
+    EXPECT_NE(help.str().find("long double"), std::string::npos);
+    EXPECT_NE(help.str().find("unsigned long long[]"), std::string::npos);
+}
+
 TEST(ParseEdgeCases, PositionalErrorsUseRegisteredName)
 {
     ArgumentParser p("prog", "test");
