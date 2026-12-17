@@ -165,6 +165,59 @@ TEST(Flag, CombinedShortFlags)
     EXPECT_TRUE(p.get<bool>("quiet"));
 }
 
+TEST(Flag, UsesPresenceAndRegisteredDefault)
+{
+    ArgumentParser p("prog", "test");
+    p.add_flag('v', "verbose", "verbose");
+    p.add_argument<bool>('e', "enabled", ArgType::Flag, "enabled", true);
+    p.add_optional<bool>("option", "boolean option", true);
+
+    Args absent({"prog"});
+    ASSERT_TRUE(p.parse_args(absent.argc(), absent.argv()));
+    EXPECT_FALSE(p.get<bool>("verbose"));
+    EXPECT_TRUE(p.get<bool>("enabled"));
+    EXPECT_FALSE(p.was_set("enabled"));
+
+    Args present({"prog", "-ve", "--option=false"});
+    ASSERT_TRUE(p.parse_args(present.argc(), present.argv()));
+    EXPECT_TRUE(p.get<bool>("verbose"));
+    EXPECT_TRUE(p.get<bool>("enabled"));
+    EXPECT_TRUE(p.was_set("enabled"));
+    EXPECT_FALSE(p.get<bool>("option"));
+    EXPECT_TRUE(p.was_set("option"));
+
+    ASSERT_TRUE(p.parse_args(absent.argc(), absent.argv()));
+    EXPECT_FALSE(p.get<bool>("verbose"));
+    EXPECT_TRUE(p.get<bool>("enabled"));
+    EXPECT_TRUE(p.get<bool>("option"));
+    EXPECT_FALSE(p.was_set("enabled"));
+}
+
+TEST(Flag, ValidatesConstraintBeforeMarkingFlagAsSet)
+{
+    ArgumentParser p("prog", "test");
+    p.add_argument<bool, Choices<bool>>('v', "verbose", ArgType::Flag, "verbose", false, {{true, false}});
+    p.add_argument<bool, Choices<bool>>('o', "off", ArgType::Flag, "off", false, {{false}});
+
+    Args invalid({"prog", "--off"});
+    try
+    {
+        (void)p.parse_args(invalid.argc(), invalid.argv());
+        FAIL() << "Expected flag constraint failure";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_STREQ(error.what(), "Invalid value 'true' for argument '--off': expected bool one of {false}.");
+    }
+    EXPECT_FALSE(p.was_set("off"));
+
+    Args valid({"prog", "-v"});
+    ASSERT_TRUE(p.parse_args(valid.argc(), valid.argv()));
+    EXPECT_TRUE(p.get<bool>("verbose"));
+    EXPECT_TRUE(p.was_set("verbose"));
+    EXPECT_FALSE(p.get<bool>("off"));
+}
+
 // ========================================================================
 // Positional arguments
 // ========================================================================

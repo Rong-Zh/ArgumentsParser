@@ -290,6 +290,8 @@ class ArgumentBase
     std::string label_type() const { return arg_type == ArgType::Flag ? "bool" : display_type(); }
 };
 
+inline bool is_presence_flag(const ArgumentBase& argument);
+
 template <typename T>
 bool underflows_to_zero(const std::string&, const T&, std::false_type)
 {
@@ -438,7 +440,10 @@ class ArgumentValueBase : public ArgumentBase
     T value;
     T initial_value;
 
-    std::string to_string() const override { return format_value(value); }
+    std::string to_string() const override
+    {
+        return this->was_parsed && is_presence_flag(*this) ? "true" : format_value(value);
+    }
 
     std::string format_default_value() const override { return format_value(initial_value); }
 
@@ -604,6 +609,12 @@ class Argument<T, void> : public ArgumentValueBase<Argument<T, void>, T>
                                  "' is marked repeatable but its type does not support push_back");
     }
 };
+
+inline bool is_presence_flag(const ArgumentBase& argument)
+{
+    return argument.arg_type == ArgType::Flag && !argument.is_helparg && !argument.is_versionarg &&
+           typeid(argument) == typeid(Argument<bool>);
+}
 
 struct ArgumentConstraintValidator;
 
@@ -1007,7 +1018,8 @@ T get_argument_value(ArgumentBase* argument, const std::string& key)
         throw std::runtime_error("Argument type mismatch: " + key + ", " + types);
     }
 
-    void* value = argument->get_value();
+    void* value = argument->was_parsed && is_presence_flag(*argument)
+                      ? &argument->was_parsed : argument->get_value();
     if (!value)
         throw std::runtime_error("Argument value is null: " + key);
     return *static_cast<T*>(value);
@@ -1135,7 +1147,8 @@ class OptionParser
                 argument.was_parsed = true;
                 return is_help ? ParseResult::HelpRequested : ParseResult::VersionRequested;
             }
-            argument.from_string("true");
+            if (!is_presence_flag(argument))
+                argument.from_string(format_value(true));
         }
         else
         {
