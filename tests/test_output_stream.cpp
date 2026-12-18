@@ -165,3 +165,57 @@ TEST(ParseResult, SubCommandParserBooleanContract)
     EXPECT_FALSE(parser.parse_args(2, version_argv));
     testing::internal::GetCapturedStdout();
 }
+
+TEST(ParseResult, PositionalCountIsCheckedBeforeConversionForBothParsers)
+{
+    ArgumentParser parser;
+    parser.add_positional<int>("count", "count");
+    SubCommandParser commands("tool", "test");
+    auto& options = commands.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    options.add_positional<int>("count", "count");
+    char tool[] = "tool", run[] = "run", invalid[] = "bad", extra[] = "extra";
+    char* argv[] = {tool, run, invalid, extra};
+    for (bool subcommand : {false, true})
+    {
+        try
+        {
+            if (subcommand)
+                (void)commands.parse_args(4, argv);
+            else
+                (void)parser.parse_args(3, argv + 1);
+            FAIL() << "Extra positional argument accepted";
+        }
+        catch (const std::runtime_error& error)
+        {
+            EXPECT_STREQ(error.what(), "Unexpected positional argument: extra");
+        }
+    }
+}
+
+TEST(ParseResult, BothParsersRejectNumericVersionAliases)
+{
+    ArgumentParser parser;
+    SubCommandParser commands("tool", "test");
+    for (char alias : {'1', '.'})
+    {
+        EXPECT_THROW(parser.add_version(alias, "version"), std::runtime_error);
+        EXPECT_THROW(commands.add_version(alias, "version"), std::runtime_error);
+    }
+}
+
+TEST(OutputStream, BothParsersUseTheSameArgumentSections)
+{
+    ArgumentParser parser("tool run", "run");
+    SubCommandParser commands("tool", "test");
+    auto& options = commands.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
+    parser.add_required<int>('n', "number", "number");
+    options.add_required<int>('n', "number", "number");
+    parser.add_flag("verbose", "verbose");
+    options.add_flag("verbose", "verbose");
+    parser.add_positional_variadic<std::string>("files", "files", true);
+    options.add_positional_variadic<std::string>("files", "files", true);
+    std::ostringstream first, second;
+    parser.print_help(first);
+    commands.print_subcommand_help("run", second);
+    EXPECT_EQ(first.str(), second.str());
+}

@@ -221,7 +221,21 @@ auto counts = parser.get<std::vector<int>>("count");
 
 ## Advanced Features
 
+### Numeric Defaults
+
+Built-in numeric defaults must be finite and exactly representable by the
+registered type. Registration throws `std::runtime_error` before narrowing a
+value such as `1.9` to `int` or converting `-1` to `unsigned`. Exact conversions
+such as `0` to `double` and `1.0` to `int` are allowed. For a `float` default,
+write `0.1f` if you intend single precision. A conversion already performed by
+the caller cannot be checked against the original value.
+
 ### 1. Argument Constraints
+
+For the built-in constraints, match the element type to the argument type.
+For example, use `Range<double>(0, 1)` for a `double` argument. A mismatched
+`Range<int>` or `Choices<int>` fails at compile time, preventing a narrowing
+conversion during validation. Custom constraints still use `check()` and `desc()`.
 
 #### Range Constraint
 ```cpp
@@ -283,15 +297,47 @@ parser.footnote("Maintainer: Your Name, Email: your@email.com");
 -p10 -abc       # Mixed
 ```
 
+The whole short flag cluster is validated before printing help or version
+information. Unknown, repeated, deprecated and value-taking members are
+errors. `-h=false` and `-V=2` are rejected like their long forms. In a valid
+cluster containing both requests, the first request determines the output.
+Separate tokens after a help or version request are not parsed.
+
 ### Long Options
 
 Long option names use valid UTF-8 and require at least two code points. Use a short
-option such as `-x` for a single ASCII letter. Control characters are rejected.
+option such as `-x` for a single ASCII letter. Short options are printable ASCII
+excluding whitespace, `-`, `=`, digits and `.`. An unknown short option is reported
+as a complete UTF-8 character or an escaped byte if the sequence is malformed.
 
 ```bash
 --param=10      # Option with value (equals sign)
 --param 10      # Option with value (space-separated)
 --verbose       # Flag
+```
+
+### Subcommand Names and Version Options
+
+Subcommand names and positional names can consist of a single UTF-8 code point.
+The same UTF-8 checks apply to long options and subcommands. Names cannot start
+with `-` or contain ASCII whitespace, control characters or `=`. The command
+name `help` is reserved.
+
+Calling `set_program_name("Runner")` on the options returned by
+`add_subcommand("run", ...)` changes the subcommand help heading to
+`tool Runner`. The command list, usage line, dispatch and `get_current_command()`
+keep the registered name `run`. An empty display name restores the registered
+name in the heading.
+
+`set_version()` sets the version string. Each call to `add_version()` registers
+another way to print it. Both parsers keep previously registered aliases and
+reject duplicate short or long options. The subcommand dispatcher reserves
+`-h` and `--help` and recognizes version options before the command name.
+
+```cpp
+parser.set_version("1.2.3");
+parser.add_version();               // -V and --version
+parser.add_version('r', "release");  // -r and --release
 ```
 
 ## Supported Types
@@ -337,20 +383,32 @@ Maintainer: Your Name, Email: your@email.com
 ## Parsing Behavior
 
 - A single `-` is treated as a positional value, commonly used by applications to represent standard input or output.
-- `--` ends option parsing. Every following token is positional.
-  If an option still needs a value, parsing reports a missing value. Use `--name=--`
-  to pass `--` as a literal option value.
+- An option that needs a separate value takes the next token, even if it starts with a dash.
+  For example, `--output --verbose` stores the string `--verbose`, while `--port --verbose`
+  reports an invalid integer. A missing value is reported only at the end of the command line.
+- `--` ends option parsing when no option is waiting for a value. In `--output -- --verbose`,
+  the output is `--` and `--verbose` is parsed as an option. In `--output=-- -- --verbose`,
+  the output is `--` and `--verbose` is positional.
 - `--name=` passes an empty string explicitly.
 - Built-in numeric arguments use ASCII digits and `.` as the decimal point in every locale.
   `.5` and `-.5` are valid for floating-point arguments. Comma decimals and full-width digits
   produce a format error.
+- `signed char` and `unsigned char` accept decimal integers within their type limits.
+  Plain `char` requires exactly one byte, including a space, a tab or a literal `-`.
+  No whitespace is trimmed. Help and constraint messages show printable ASCII
+  characters directly and escape other bytes as `\xNN` for display.
+- Each floating-point `Choices` entry must be finite. Registration rejects NaN and
+  either infinity, even when other entries are finite. A `Range` can have infinite
+  endpoints if the interval still contains a representable finite value.
+- Both parsers reject extra positional arguments before converting positional values.
 - Boolean flags do not accept an inline value such as `--verbose=false`; use a typed boolean option when a value is required.
 - `parse_args()` returns `true` after normal parsing and `false` after handling help or version output.
 - Parsing errors throw without printing help automatically. Applications decide whether an error should be followed by `print_help()`.
 - Each ordinary parse resets its registered arguments. A subcommand parse resets the selected command's
   arguments, while other commands retain their own last parsed state. Help displays registered defaults.
-- A parser with a registered help option and no required arguments displays help when invoked without
+- A parser with an active help option and no required arguments displays help when invoked without
   arguments. The same rule applies to a selected subcommand and skips its callback.
+  Deprecated help options do not trigger automatic help and are rejected when used explicitly.
 - `get("x")` first looks up the exact registered name, then falls back to the single-character
   short option. String overloads of `exists()`, `was_set()`, and `deprecate()`
   use exact registered names. Use a character such as `'x'` for explicit short-option access.
@@ -360,6 +418,8 @@ Maintainer: Your Name, Email: your@email.com
 - Invalid command lines throw `std::runtime_error`. Allocation failures propagate as `std::bad_alloc`.
   Only read argument values when `parse_args()` returns `true`.
 - A variadic positional argument must be the final positional argument.
+- Sequence labels in help use `int[]`, `string[]`, etc. A `get<T>()` type mismatch reports
+  the concrete container, e.g. `expected std::list<int>, got std::vector<int>`.
 - Repeating a non-repeatable option is an error. Use `add_repeatable<T>` when multiple values are expected.
 - Pass `true` as the final argument to `add_positional`, `add_positional_variadic`, or `add_repeatable` to place it in the required arguments. Flags are always optional.
 - Required positionals must precede optional and variadic positionals.
@@ -375,6 +435,11 @@ parser.print_help(output);
 
 parser.print_version(std::cerr);
 ```
+
+Help uses spaces for padding and restores the caller's formatting on return.
+Column widths account for common CJK and fullwidth characters and combining
+accents. Complex emoji sequences and terminal-specific font settings may
+produce different alignments.
 
 ## Building and Testing
 
@@ -411,7 +476,11 @@ cmake -S . -B build -DCMAKE_PREFIX_PATH="$HOME/.local"
 cmake --build build
 ```
 
-The Makefile stores its outputs in `build/make`. `make test` uses `pkg-config`
+The `test_parser_parity` suite compares 33,825 command lines between a standalone
+parser and a subcommand. It checks parsed values, explicit argument presence,
+help output and error messages. Both CMake and Make run the suite.
+
+The Makefile stores its outputs in `$(BUILD)/arguments-parser` (default `build/make/arguments-parser`). `make test` uses `pkg-config`
 to find the locally installed `gtest_main` package. Tests default to C++14,
 or C++17 with GoogleTest 1.17 and later. Set `GTEST_CXX_STANDARD` if your
 GoogleTest package requires another standard. Example and smoke programs
@@ -425,7 +494,43 @@ make test
 make examples
 ```
 
+Make creates and marks its own `arguments-parser` subdirectory. It refuses an
+unmarked or symlinked output directory. `make clean` only removes known
+artifacts inside that marked subdirectory. Existing files in `BUILD`,
+including outputs from older Makefiles, are left alone.
+
+### Release verification
+
+Run the following on Linux with GCC or Clang, or on macOS with Apple Clang.
+The script requires local CMake, GNU Make, GoogleTest and pkg-config.
+It runs the Release tests, checks a relocated installation from a separate
+C++11 project, runs the Makefile suite and checks invalid constraint types
+and cleanup. All build and installation paths are temporary.
+
+```bash
+CXX=clang++ sh tests/test_release.sh
+CXX=g++ sh tests/test_release.sh  # Linux with GCC
+```
+
+Run `sh tests/test_build.sh` for just the compile-time constraint and
+Makefile isolation checks.
+
 ## Project Structure
+
+Each header can be copied and included independently. Their shared implementation
+is guarded by `ARGUMENTS_PARSER_CORE_INCLUDED`. Keep this section
+identical in both headers. `cmake/VerifySharedHeaders.cmake` checks it during tests.
+
+| Internal component | Responsibility |
+| --- | --- |
+| `ArgumentRegistry` | Owns registered arguments and maintains name, alias and positional indexes. |
+| `OptionParser` | Resets values, scans options, binds positionals and checks required arguments. |
+| `TypedArgument<T>` | Stores the initial and current values and handles conversion errors. |
+| `Argument<T, U>` | Validates a candidate against its constraint before storing it. |
+| `HelpFormatter` | Formats usage parameters and the required, optional and positional sections. |
+
+`SubCommandParser` selects a command and runs the same option parser on its
+arguments. It also handles global help, version output and callback dispatch.
 
 ```
 ArgumentsParser/
@@ -433,7 +538,8 @@ ArgumentsParser/
 |-- SubCommandParser.h     # Subcommand support
 |-- tests/
 |   |-- example1.cpp       # Basic usage example
-|   `-- example2.cpp       # Subcommand example
+|   |-- example2.cpp       # Subcommand example
+|   `-- test_parser_parity.cpp  # Cross-parser regression tests
 `-- README.md              # This file
 ```
 

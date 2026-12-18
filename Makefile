@@ -8,13 +8,18 @@ GTEST_CFLAGS         = $(shell $(PKG_CONFIG) --cflags gtest_main)
 GTEST_LIBS           = $(shell $(PKG_CONFIG) --libs gtest_main) -pthread
 
 BUILD ?= build/make
+ifeq ($(strip $(BUILD)),)
+$(error BUILD must name a build directory)
+endif
 
-# Escape rule paths for Make. Quote the original BUILD path in recipes.
+# BUILD is caller-owned. All Make outputs live in a dedicated child directory.
+output_dir := $(BUILD)/arguments-parser
+# Escape rule paths for Make and quote the original path in recipes.
 empty :=
 space := $(empty) $(empty)
-build_dir := $(subst $(space),\$(space),$(BUILD))
+build_dir := $(subst $(space),\$(space),$(output_dir))
 
-GTEST_NAMES   := test_argument_parser test_subcommand_parser test_output_stream
+GTEST_NAMES   := test_argument_parser test_subcommand_parser test_output_stream test_parser_parity
 SMOKE_NAMES   := test_include_both test_include_both_reverse test_registration_failures
 TEST_NAMES    := $(GTEST_NAMES) $(SMOKE_NAMES)
 EXAMPLE_NAMES := example1 example2
@@ -27,18 +32,27 @@ ARGUMENT_HEADER   := $(build_dir)/standalone/example1/ArgumentParser.h
 SUBCOMMAND_HEADER := $(build_dir)/standalone/example2/SubCommandParser.h
 DEPFILES          := $(addprefix $(build_dir)/,$(addsuffix .d,$(TEST_NAMES) $(EXAMPLE_NAMES)))
 
-.PHONY: all examples test check-shared-headers clean
+.PHONY: all examples test check-shared-headers prepare-build clean
 
 all: $(TESTS) $(EXAMPLES)
 
 examples: $(EXAMPLES)
 
-$(build_dir):
-	mkdir -p "$(BUILD)"
+prepare-build:
+	@set -e; mkdir -p "$(BUILD)"; \
+	dir="$(output_dir)"; \
+	if mkdir "$$dir" 2>/dev/null; then \
+		touch "$$dir/.arguments-parser-build"; \
+	elif [ -L "$$dir" ] || [ ! -f "$$dir/.arguments-parser-build" ]; then \
+		echo "Refusing to use unowned build directory: $$dir" >&2; exit 1; \
+	fi; \
+	for subdir in standalone standalone/example1 standalone/example2; do \
+		if [ -L "$$dir/$$subdir" ]; then echo "Unexpected symlink: $$dir/$$subdir" >&2; exit 1; fi; \
+	done
 
 # Explicit source rules preserve paths containing spaces.
 define program_source
-$(build_dir)/$(1): tests/$(1).cpp Makefile | $(build_dir)
+$(build_dir)/$(1): tests/$(1).cpp Makefile | prepare-build
 endef
 $(foreach program,$(TEST_NAMES) $(EXAMPLE_NAMES),$(eval $(call program_source,$(program))))
 
@@ -50,12 +64,12 @@ $(SMOKE_TESTS):
 
 $(ARGUMENT_HEADER): ArgumentParser.h
 $(SUBCOMMAND_HEADER): SubCommandParser.h
-$(ARGUMENT_HEADER) $(SUBCOMMAND_HEADER):
+$(ARGUMENT_HEADER) $(SUBCOMMAND_HEADER): | prepare-build
 	mkdir -p "$$(dirname "$@")"
 	cp "$<" "$@"
 
 $(EXAMPLES):
-	$(CXX) -I"$(BUILD)/standalone/$$(basename "$@")" $(CPPFLAGS) -std=c++11 $(CXXFLAGS) -MMD -MP -MF "$@.d" -MQ "$@" $(LDFLAGS) -o "$@" "$<" $(LDLIBS)
+	$(CXX) -I"$(output_dir)/standalone/$$(basename "$@")" $(CPPFLAGS) -std=c++11 $(CXXFLAGS) -MMD -MP -MF "$@.d" -MQ "$@" $(LDFLAGS) -o "$@" "$<" $(LDLIBS)
 $(build_dir)/example1: $(ARGUMENT_HEADER)
 $(build_dir)/example2: $(SUBCOMMAND_HEADER)
 
@@ -63,10 +77,21 @@ check-shared-headers:
 	$(CMAKE) -P cmake/VerifySharedHeaders.cmake
 
 test: check-shared-headers $(TESTS) $(EXAMPLES)
-	@set -e; for executable in $(TEST_NAMES); do "$(BUILD)/$$executable"; done
-	@set -e; for example in $(EXAMPLE_NAMES); do "$(BUILD)/$$example" --help >/dev/null; done
+	@set -e; for executable in $(TEST_NAMES); do "$(output_dir)/$$executable"; done
+	@set -e; for example in $(EXAMPLE_NAMES); do "$(output_dir)/$$example" --help >/dev/null; done
 
 clean:
-	rm -rf -- "$(BUILD)"
+	@set -e; dir="$(output_dir)"; \
+	[ ! -L "$$dir" ] && [ -f "$$dir/.arguments-parser-build" ] || exit 0; \
+	CDPATH= cd -- "$$dir"; \
+	for program in $(TEST_NAMES) $(EXAMPLE_NAMES); do \
+		rm -f -- "$$program" "$$program.d"; \
+	done; \
+	if [ ! -L standalone ]; then \
+		[ -L standalone/example1 ] || rm -f -- standalone/example1/ArgumentParser.h; \
+		[ -L standalone/example2 ] || rm -f -- standalone/example2/SubCommandParser.h; \
+	fi
 
+ifneq ($(wildcard $(build_dir)/.arguments-parser-build),)
 -include $(DEPFILES)
+endif

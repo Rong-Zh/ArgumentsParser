@@ -56,6 +56,25 @@ void operator delete(void* storage) noexcept
     std::free(storage);
 }
 
+// Standard algorithms may request temporary storage with nothrow new.
+// Route it through the same malloc/free pair, including under AddressSanitizer.
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    try
+    {
+        return ::operator new(size);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return nullptr;
+    }
+}
+
+void operator delete(void* storage, const std::nothrow_t&) noexcept
+{
+    ::operator delete(storage);
+}
+
 #if defined(__cpp_sized_deallocation)
 void operator delete(void* storage, std::size_t) noexcept
 {
@@ -170,9 +189,9 @@ void verify_version_option(SubCommandParser& parser, std::string option, bool re
 
 void verify_version_registration(bool initially_registered)
 {
-    const std::string replacement_name = "replacement-version-" + std::string(128, 'x');
-    const std::string replacement_help = "Replacement version help " + std::string(128, 'x');
-    const std::string replacement_option = "--" + replacement_name;
+    const std::string additional_name = "additional-version-" + std::string(128, 'x');
+    const std::string additional_help = "Additional version help " + std::string(128, 'x');
+    const std::string additional_option = "--" + additional_name;
     verify_allocation_failures([&](std::size_t index) {
         SubCommandParser parser("tool", "tool");
         parser.set_version("1.2.3");
@@ -182,7 +201,7 @@ void verify_version_registration(bool initially_registered)
         std::ostringstream original_help;
         parser.print_help(original_help);
         const auto register_version = [&] {
-            parser.add_version('r', replacement_name, replacement_help);
+            parser.add_version('r', additional_name, additional_help);
         };
 
         bool completed = true;
@@ -200,19 +219,19 @@ void verify_version_registration(bool initially_registered)
             verify_version_option(parser, "-V", initially_registered);
             verify_version_option(parser, "--version", initially_registered);
             verify_version_option(parser, "-r", false);
-            verify_version_option(parser, replacement_option, false);
+            verify_version_option(parser, additional_option, false);
 
             register_version();
         }
 
         std::ostringstream updated_help;
         parser.print_help(updated_help);
-        require(updated_help.str().find("-r, " + replacement_option + "    " + replacement_help) != std::string::npos,
+        require(updated_help.str().find("-r, " + additional_option + "    " + additional_help) != std::string::npos,
                 "Version registration did not update help");
-        verify_version_option(parser, "-V", false);
-        verify_version_option(parser, "--version", false);
+        verify_version_option(parser, "-V", initially_registered);
+        verify_version_option(parser, "--version", initially_registered);
         verify_version_option(parser, "-r", true);
-        verify_version_option(parser, replacement_option, true);
+        verify_version_option(parser, additional_option, true);
         return completed;
     });
 }

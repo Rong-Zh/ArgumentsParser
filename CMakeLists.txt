@@ -68,6 +68,7 @@ if(ARGUMENTS_PARSER_BUILD_TESTS AND BUILD_TESTING)
     arguments_parser_add_test(test_argument_parser tests/test_argument_parser.cpp)
     arguments_parser_add_test(test_subcommand_parser tests/test_subcommand_parser.cpp)
     arguments_parser_add_test(test_output_stream tests/test_output_stream.cpp)
+    arguments_parser_add_test(test_parser_parity tests/test_parser_parity.cpp)
 
     function(arguments_parser_add_smoke_test name)
         add_executable(${name} tests/${name}.cpp)

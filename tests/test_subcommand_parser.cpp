@@ -539,7 +539,27 @@ TEST(SubCommandEdgeCases, RejectsFloatingPointUnderflowToZero)
     EXPECT_EQ(p.get<float>("ratio"), 0.0f);
 }
 
-TEST(SubCommandEdgeCases, MissingNumericValueBeforeRegisteredOption)
+TEST(SubCommandEdgeCases, MissingValueAtEndOfCommandLine)
+{
+    SubCommandParser cmd("tool", "tool");
+    ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
+    p.add_optional<int>('p', "port", "port", 80);
+    for (const std::string option : {"--port", "-p"})
+    {
+        Args args({"tool", "run", option});
+        try
+        {
+            (void)cmd.parse_args(args.argc(), args.argv());
+            FAIL() << "Expected missing option value";
+        }
+        catch (const std::runtime_error& error)
+        {
+            EXPECT_EQ(std::string(error.what()), "Argument " + option + " requires a value");
+        }
+    }
+}
+
+TEST(SubCommandEdgeCases, RegisteredOptionIsParsedAsNumericInput)
 {
     SubCommandParser cmd("tool", "tool");
     ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
@@ -549,11 +569,11 @@ TEST(SubCommandEdgeCases, MissingNumericValueBeforeRegisteredOption)
     try
     {
         (void)cmd.parse_args(a.argc(), a.argv());
-        FAIL() << "Expected missing value failure";
+        FAIL() << "Expected invalid integer value";
     }
     catch (const std::runtime_error& error)
     {
-        EXPECT_EQ(std::string(error.what()), "Argument '--port' requires a value before '--verbose'.");
+        EXPECT_EQ(std::string(error.what()), "Invalid value '--verbose' for argument '--port': expected int.");
     }
 }
 
@@ -578,7 +598,7 @@ TEST(SubCommandEdgeCases, HelpLikeValueIsNotSpecial)
     EXPECT_EQ(p.get<std::string>("output"), "--help");
 }
 
-TEST(SubCommandEdgeCases, PreservesOptionTerminatorWhenExpectingString)
+TEST(SubCommandEdgeCases, DoubleDashIsAValueWhenExpected)
 {
     SubCommandParser cmd("tool", "tool");
     auto& options = cmd.add_subcommand("run", "run", [](ArgumentOptions&) { return 0; });
@@ -586,16 +606,11 @@ TEST(SubCommandEdgeCases, PreservesOptionTerminatorWhenExpectingString)
     options.add_flag('v', "verbose", "verbose");
     options.add_positional_variadic<std::string>("files", "input files");
 
-    Args missing({"tool", "run", "--output", "--", "--verbose", "reads.bam"});
-    try
-    {
-        (void)cmd.parse_args(missing.argc(), missing.argv());
-        FAIL() << "Expected missing value failure";
-    }
-    catch (const std::runtime_error& error)
-    {
-        EXPECT_NE(std::string(error.what()).find("requires a value"), std::string::npos);
-    }
+    Args separate({"tool", "run", "--output", "--", "--verbose", "reads.bam"});
+    ASSERT_TRUE(cmd.parse_args(separate.argc(), separate.argv()));
+    EXPECT_EQ(options.get<std::string>("output"), "--");
+    EXPECT_TRUE(options.get<bool>("verbose"));
+    EXPECT_EQ(options.get<std::vector<std::string>>("files"), (std::vector<std::string>{"reads.bam"}));
 
     Args literal({"tool", "run", "--output=--", "--", "--verbose", "reads.bam"});
     ASSERT_TRUE(cmd.parse_args(literal.argc(), literal.argv()));
@@ -690,7 +705,7 @@ TEST(SubCommandRegistration, RejectsConstraintsWithoutAllowedValues)
     EXPECT_NO_THROW((options.add_optional<int, Range<int>>("score", "score", Expected<int>(), Range<int>(3, 3))));
 }
 
-TEST(SubCommandRegistration, FloatingConstraintsRequireAnAvailableFiniteValue)
+TEST(SubCommandRegistration, ChoicesRejectNonfiniteValuesAndRangesAllowInfiniteBounds)
 {
     ArgumentOptions options;
     const float infinity = std::numeric_limits<float>::infinity();
@@ -698,6 +713,13 @@ TEST(SubCommandRegistration, FloatingConstraintsRequireAnAvailableFiniteValue)
     EXPECT_THROW((options.add_optional<float, Choices<float>>("invalid-choice", "choice", {},
                                                               Choices<float>{{nan, -infinity}})),
                  std::runtime_error);
+    for (float invalid : {nan, infinity, -infinity})
+    {
+        EXPECT_THROW((options.add_optional<float, Choices<float>>("mixed", "choice", {},
+                                                                   Choices<float>{{invalid, 1.0f}})),
+                     std::runtime_error);
+        EXPECT_FALSE(options.exists("mixed"));
+    }
     EXPECT_THROW((options.add_optional<float, Range<float>>("negative-infinity", "range", {},
                                                             Range<float>(-infinity, -infinity))),
                  std::runtime_error);
@@ -730,6 +752,62 @@ TEST(SubCommandRegistration, RejectsInvalidCommandNames)
     EXPECT_THROW(cmd.add_subcommand("bad=name", "bad", callback), std::runtime_error);
     EXPECT_THROW(cmd.add_subcommand("bad name", "bad", callback), std::runtime_error);
     EXPECT_THROW(cmd.add_subcommand("help", "reserved", callback), std::runtime_error);
+}
+
+TEST(SubCommandRegistration, ValidatesUtf8AndAllowsSingleCodePoints)
+{
+    SubCommandParser cmd("tool", "tool");
+    const auto callback = [](ArgumentOptions&) { return 7; };
+    const std::vector<std::string> invalid = {
+        "bad\x01", "bad\x7f", "bad\xc2\x85", "bad\xe0\x80\x80", "bad\xf0\x90",
+        "bad\xed\xa0\x80", "bad\xf4\x90\x80\x80", std::string("bad\0name", 8)
+    };
+    for (const auto& name : invalid)
+    {
+        EXPECT_THROW(cmd.add_subcommand(name, "bad", callback), std::runtime_error);
+        EXPECT_FALSE(cmd.has_command(name));
+    }
+    for (const auto* name : {"x", u8"\u503c", u8"\u8f93\u5165", u8"\U0001f600"})
+    {
+        cmd.add_subcommand(name, "valid", callback);
+        Args args({"tool", name});
+        ASSERT_TRUE(cmd.parse_args(args.argc(), args.argv()));
+        EXPECT_EQ(cmd.get_current_command(), name);
+        EXPECT_EQ(cmd.execute(), 7);
+    }
+}
+
+TEST(SubCommand, DisplayNameDoesNotChangeInvocation)
+{
+    SubCommandParser cmd("tool", "tool");
+    auto& options = cmd.add_subcommand("run", "Run a task", [](ArgumentOptions&) { return 7; });
+    options.set_program_name("Runner");
+    options.add_help();
+    EXPECT_EQ(options.get_program_name(), "Runner");
+    std::ostringstream help;
+    cmd.print_subcommand_help("run", help);
+    EXPECT_EQ(help.str().find("tool Runner: Run a task\n"), 0U);
+    EXPECT_NE(help.str().find("Usage: tool run [options]"), std::string::npos);
+    EXPECT_FALSE(cmd.has_command("Runner"));
+    for (const auto& tokens : std::vector<std::vector<std::string>>{{"tool", "run", "--help"}, {"tool", "help", "run"}})
+    {
+        Args args(tokens);
+        testing::internal::CaptureStdout();
+        const bool ready = cmd.parse_args(args.argc(), args.argv());
+        const auto output = testing::internal::GetCapturedStdout();
+        EXPECT_FALSE(ready);
+        EXPECT_EQ(output, help.str());
+        EXPECT_EQ(cmd.execute(), 0);
+    }
+    Args invocation({"tool", "run", "--"});
+    ASSERT_TRUE(cmd.parse_args(invocation.argc(), invocation.argv()));
+    EXPECT_EQ(cmd.get_current_command(), "run");
+    EXPECT_EQ(cmd.execute(), 7);
+
+    options.set_program_name("");
+    std::ostringstream fallback;
+    cmd.print_subcommand_help("run", fallback);
+    EXPECT_EQ(fallback.str().find("tool run: Run a task\n"), 0U);
 }
 
 TEST(SubCommandRegistration, CannotRegisterAfterVariadic)
@@ -846,7 +924,7 @@ TEST(SubCommandParse, PositionalNamesAreNotOptions)
     EXPECT_EQ(p.get<std::vector<std::string>>("files"), (std::vector<std::string>{"--files=second"}));
 }
 
-TEST(SubCommandEdgeCases, PositionalNameIsNotARegisteredValueBoundary)
+TEST(SubCommandEdgeCases, PositionalNameIsParsedAsNumericInput)
 {
     SubCommandParser cmd("tool", "tool");
     ArgumentOptions &p = cmd.add_subcommand("run", "run", [](ArgumentOptions &) { return 0; });
@@ -883,9 +961,21 @@ TEST(SubCommandRegistration, PositionalCannotHaveShortOption)
         }
         catch (const std::runtime_error& error)
         {
-            const char* expected = short_opt == 'i' ? "Short option 'i' already exists."
-                                                    : "Long option 'input' already exists.";
-            EXPECT_STREQ(error.what(), expected);
+            EXPECT_STREQ(error.what(), "Positional argument 'input' cannot have a short option.");
+        }
+    }
+
+    for (const char short_opt : {'i', 'j'})
+    {
+        try
+        {
+            p.add_flag(short_opt, "input", "duplicate");
+            FAIL() << "Expected duplicate registration to fail";
+        }
+        catch (const std::runtime_error& error)
+        {
+            EXPECT_STREQ(error.what(), short_opt == 'i' ? "Short option 'i' already exists."
+                                                         : "Long option 'input' already exists.");
         }
     }
 }

@@ -25,8 +25,8 @@ SOFTWARE.
 
 #pragma once
 
-#ifndef ARGUMENTS_PARSER_SHARED_DEFINITIONS_INCLUDED
-#define ARGUMENTS_PARSER_SHARED_DEFINITIONS_INCLUDED
+#ifndef ARGUMENTS_PARSER_CORE_INCLUDED
+#define ARGUMENTS_PARSER_CORE_INCLUDED
 
 // Keep the shared definitions identical in both standalone headers.
 
@@ -34,7 +34,6 @@ SOFTWARE.
 #include <cctype>
 #include <cmath>
 #include <cstdint>
-#include <cstring>
 #include <deque>
 #include <functional>
 #include <iomanip>
@@ -54,9 +53,6 @@ SOFTWARE.
 #include <vector>
 
 #include <sys/stat.h>
-
-#ifndef ARGUMENTS_PARSER_BASE_TYPES_DEFINED
-#define ARGUMENTS_PARSER_BASE_TYPES_DEFINED
 
 enum class BoundType : uint8_t
 {
@@ -96,22 +92,21 @@ class File
     operator std::string() const { return path; }
 };
 
-#endif
-
 namespace detail
 {
 
-class StreamStateGuard
+class StreamFormatGuard
 {
   public:
-    explicit StreamStateGuard(std::ios& stream)
+    explicit StreamFormatGuard(std::ios& stream)
         : stream_(stream), flags_(stream.flags()), precision_(stream.precision()), width_(stream.width()),
           fill_(stream.fill())
     {
         stream_.width(0);
+        stream_.fill(' ');
     }
 
-    ~StreamStateGuard()
+    ~StreamFormatGuard()
     {
         stream_.flags(flags_);
         stream_.precision(precision_);
@@ -120,8 +115,8 @@ class StreamStateGuard
     }
 
   private:
-    StreamStateGuard(const StreamStateGuard&);
-    StreamStateGuard& operator=(const StreamStateGuard&);
+    StreamFormatGuard(const StreamFormatGuard&);
+    StreamFormatGuard& operator=(const StreamFormatGuard&);
 
     std::ios& stream_;
     std::ios::fmtflags flags_;
@@ -146,70 +141,53 @@ inline std::string format_argument_name(ArgType type, const std::string& name)
     return is_positional_type(type) ? name : "--" + name;
 }
 
-inline bool starts_with(const std::string& str, const std::string& prefix)
-{
-    if (prefix.length() > str.length())
-    {
-        return false;
-    }
-    return str.compare(0, prefix.length(), prefix) == 0;
-}
-
-inline bool ends_with(const std::string& str, const std::string& suffix)
-{
-    if (suffix.length() > str.length())
-    {
-        return false;
-    }
-    return str.compare(str.length() - suffix.length(), suffix.length(), suffix) == 0;
-}
-
 inline bool is_long_option_token(const std::string& arg)
 {
-    return starts_with(arg, "--");
+    return arg.size() >= 2 && arg[0] == '-' && arg[1] == '-';
 }
 
-inline bool is_numeric_value_prefix(char character)
+inline bool is_digit_or_decimal_point(char character)
 {
     return std::isdigit(static_cast<unsigned char>(character)) || character == '.';
 }
 
 inline bool is_short_option_token(const std::string& arg)
 {
-    if (arg.size() < 2 || !starts_with(arg, "-") || starts_with(arg, "--"))
-    {
-        return false;
-    }
     // A digit or decimal point after '-' starts a value token.
-    return !is_numeric_value_prefix(arg[1]);
+    return arg.size() >= 2 && arg[0] == '-' && arg[1] != '-' && !is_digit_or_decimal_point(arg[1]);
 }
 
-inline bool accepts_option_token_as_value(const std::string& type)
+// Whitelist: sequential containers treated as appendable for repeatable arguments.
+// Excludes std::string which has push_back but is not a container in this context.
+template <typename T>
+struct is_appendable : std::false_type
 {
-    return type == "string" || type == "file" || type == "string[]" || type == "file[]";
-}
+};
 
-inline std::string format_constraint(std::string description)
+template <typename T, typename A>
+struct is_appendable<std::vector<T, A>> : std::true_type
 {
-    const size_t first = description.find_first_not_of(' ');
-    description = first == std::string::npos ? std::string() : description.substr(first);
-    const std::string range_prefix = "Range: ";
-    const std::string choices_prefix = "Choices: ";
-    if (description.compare(0, range_prefix.size(), range_prefix) == 0)
-        return "in range " + description.substr(range_prefix.size());
-    if (description.compare(0, choices_prefix.size(), choices_prefix) == 0)
-        return "one of " + description.substr(choices_prefix.size());
-    return "satisfying " + description;
-}
+};
+
+template <typename T, typename A>
+struct is_appendable<std::deque<T, A>> : std::true_type
+{
+};
+
+template <typename T, typename A>
+struct is_appendable<std::list<T, A>> : std::true_type
+{
+};
 
 template <typename T>
-std::string format_number(const T& value, std::false_type)
+typename std::enable_if<!is_appendable<T>::value && !std::is_floating_point<T>::value, std::string>::type
+format_value(const T& value)
 {
     return std::to_string(value);
 }
 
 template <typename T>
-std::string format_number(const T& value, std::true_type)
+typename std::enable_if<std::is_floating_point<T>::value, std::string>::type format_value(const T& value)
 {
     std::ostringstream output;
     output.imbue(std::locale::classic());
@@ -217,16 +195,22 @@ std::string format_number(const T& value, std::true_type)
     return output.str();
 }
 
-template <typename T>
-std::string format_value(const T& value)
-{
-    return format_number(value, std::is_floating_point<T>());
-}
-
 template <>
 inline std::string format_value(const std::string& value)
 {
     return value;
+}
+
+template <>
+inline std::string format_value<char>(const char& value)
+{
+    const auto byte = static_cast<unsigned char>(value);
+    if (byte >= 0x20 && byte < 0x7f)
+        return std::string(1, value);
+
+    // Keep control bytes and incomplete UTF-8 sequences out of help and diagnostics.
+    constexpr char hex[] = "0123456789ABCDEF";
+    return std::string("\\x") + hex[byte >> 4] + hex[byte & 0x0f];
 }
 
 template <>
@@ -242,21 +226,19 @@ inline std::string format_value<File>(const File& value)
 }
 
 template <typename T>
-std::string format_value(const std::vector<T>& value)
+typename std::enable_if<is_appendable<T>::value, std::string>::type format_value(const T& values)
 {
-    if (value.empty())
+    std::string result;
+    for (auto it = values.begin(); it != values.end(); ++it)
     {
-        return "";
-    }
-    std::string result = format_value(value[0]);
-    for (size_t i = 1; i < value.size(); ++i)
-    {
-        result += "," + format_value(value[i]);
+        if (it != values.begin())
+            result += ",";
+        result += format_value(*it);
     }
     return result;
 }
 
-template <typename T>
+template <typename T, bool = is_appendable<T>::value>
 struct TypeName
 {
     static std::string name() { return typeid(T).name(); }
@@ -347,62 +329,61 @@ struct TypeName<File>
     static std::string name() { return "file"; }
 };
 template <typename T>
-struct TypeName<std::vector<T>>
+struct TypeName<T, true>
 {
-    static std::string name() { return TypeName<T>::name() + "[]"; }
+    static std::string name() { return TypeName<typename T::value_type>::name() + "[]"; }
 };
 
-class ArgumentBase
+// CLI labels describe the element sequence. A get<T>() mismatch needs the concrete container.
+enum class TypeFormat
 {
-  public:
-    ArgumentBase() = default;
-    virtual ~ArgumentBase() = default;
-    ArgumentBase(const ArgumentBase&) = default;
-    ArgumentBase& operator=(const ArgumentBase&) = default;
-    ArgumentBase(ArgumentBase&&) = default;
-    ArgumentBase& operator=(ArgumentBase&&) = default;
-    char short_opt = '\0';
-    std::string long_opt;
-    std::string help;
-    ArgType arg_type = ArgType::Option;
-    bool required = false;
-    bool has_default = false;  // true if a default value was provided at registration
-    bool was_parsed = false;   // true if the user supplied this argument on the command line
-    bool deprecated = false;
-    bool is_helparg = false;
-    bool is_versionarg = false;
-    bool is_repeatable = false;
-    bool is_variadic = false;  // true if this positional absorbs all remaining positional values
-
-    virtual std::string to_string() const = 0;
-    virtual void from_string(const std::string& value) = 0;
-    virtual void append_repeatable(const std::string& value) = 0;
-    virtual const std::type_info& get_type() const = 0;
-    virtual std::string display_type() const = 0;
-    virtual void* get_value() = 0;
-    virtual void reset() = 0;
-    virtual std::string format_default_value() const { return to_string(); }
-
-    std::string label_type() const { return arg_type == ArgType::Flag ? "bool" : display_type(); }
+    CommandLine,
+    Cpp
 };
-
-inline bool is_presence_flag(const ArgumentBase& argument);
 
 template <typename T>
-bool underflows_to_zero(const std::string&, const T&, std::false_type)
+struct CppTypeName : TypeName<T>
+{
+};
+
+template <typename T, typename Allocator>
+struct CppTypeName<std::vector<T, Allocator>>
+{
+    static std::string name() { return "std::vector<" + CppTypeName<T>::name() + ">"; }
+};
+
+template <typename T, typename Allocator>
+struct CppTypeName<std::deque<T, Allocator>>
+{
+    static std::string name() { return "std::deque<" + CppTypeName<T>::name() + ">"; }
+};
+
+template <typename T, typename Allocator>
+struct CppTypeName<std::list<T, Allocator>>
+{
+    static std::string name() { return "std::list<" + CppTypeName<T>::name() + ">"; }
+};
+
+template <typename T>
+typename std::enable_if<!std::is_floating_point<T>::value, bool>::type
+underflow_value(const std::string&, const T&)
 {
     return false;
 }
 
-template <typename T>
-bool underflows_to_zero(const std::string& text, T value, std::true_type)
+inline bool underflow_value(const std::string& text, long double value)
 {
-    // Digits in the exponent do not contribute to the significand.
-    return value == 0 && text.find_first_of("123456789") < text.find_first_of("eE");
+    if (value != 0.0L)
+        return false;
+
+    const auto exponent = text.find_first_of("eE");
+    const auto significand_end = exponent == std::string::npos ? text.size() : exponent;
+    const auto nonzero_digit = text.find_first_of("123456789");
+    return nonzero_digit < significand_end;
 }
 
 template <typename T>
-T parse_value(const std::string& str)
+typename std::enable_if<!is_appendable<T>::value, T>::type parse_value(const std::string& str)
 {
     std::istringstream input(str);
     if (std::is_arithmetic<T>::value)
@@ -413,11 +394,37 @@ T parse_value(const std::string& str)
         throw std::runtime_error("Failed to parse negative string " + str + " as " + TypeName<T>::name());
 
     T value;
-    if ((input >> value) && (input >> std::ws).eof() &&
-        !underflows_to_zero(str, value, std::is_floating_point<T>{}))
+    if ((input >> value) && (input >> std::ws).eof() && !detail::underflow_value(str, value))
         return value;
 
     throw std::runtime_error("Failed to parse string " + str + " as type " + TypeName<T>::name());
+}
+
+template <>
+inline char parse_value<char>(const std::string& str)
+{
+    if (str.size() != 1)
+        throw std::runtime_error("Expected a single byte.");
+    return str.front();
+}
+
+// Extract as integers because streams read signed and unsigned char as characters.
+template <>
+inline signed char parse_value<signed char>(const std::string& str)
+{
+    const int value = parse_value<int>(str);
+    if (value < (std::numeric_limits<signed char>::min)() || value > (std::numeric_limits<signed char>::max)())
+        throw std::runtime_error("Value out of range for " + TypeName<signed char>::name());
+    return static_cast<signed char>(value);
+}
+
+template <>
+inline unsigned char parse_value<unsigned char>(const std::string& str)
+{
+    const auto value = parse_value<unsigned int>(str);
+    if (value > (std::numeric_limits<unsigned char>::max)())
+        throw std::runtime_error("Value out of range for " + TypeName<unsigned char>::name());
+    return static_cast<unsigned char>(value);
 }
 
 template <>
@@ -460,227 +467,82 @@ inline File parse_value<File>(const std::string& str)
     return File(str);
 }
 
+template <typename T>
+typename std::enable_if<is_appendable<T>::value, T>::type parse_value(const std::string& str)
+{
+    return T{parse_value<typename T::value_type>(str)};
+}
+
+template <typename T>
+typename std::enable_if<std::is_constructible<T, const char*>::value, T>::type
+parse_value(const char* str)
+{
+    if (!str)
+        throw std::runtime_error("Cannot parse a null string.");
+    return T(str);
+}
+
 template <>
-inline std::vector<std::string> parse_value<std::vector<std::string>>(const std::string& str)
+inline bool parse_value<bool>(const char* str)
 {
-    return {str};
+    return parse_value<bool>(parse_value<std::string>(str));
 }
 
-// Whitelist: sequential containers treated as appendable for repeatable arguments.
-// Excludes std::string which has push_back but is not a container in this context.
-template <typename T>
-struct is_appendable : std::false_type
+// Check the source before conversion. In particular, converting an out-of-range
+// floating-point value to an integer is undefined, even for a temporary.
+template <typename T, typename U>
+typename std::enable_if<std::is_integral<T>::value && std::is_integral<U>::value, bool>::type
+is_representable(U value)
 {
-};
-
-template <typename T, typename A>
-struct is_appendable<std::vector<T, A>> : std::true_type
-{
-};
-
-template <typename T, typename A>
-struct is_appendable<std::deque<T, A>> : std::true_type
-{
-};
-
-template <typename T, typename A>
-struct is_appendable<std::list<T, A>> : std::true_type
-{
-};
-
-template <typename Derived, typename T>
-class ArgumentValueBase : public ArgumentBase
-{
-  public:
-    T value;
-    T initial_value;
-
-    std::string to_string() const override
-    {
-        return this->was_parsed && is_presence_flag(*this) ? "true" : format_value(value);
-    }
-
-    std::string format_default_value() const override { return format_value(initial_value); }
-
-    const std::type_info& get_type() const override { return typeid(T); }
-
-    std::string display_type() const override { return TypeName<T>::name(); }
-
-    void* get_value() override { return &value; }
-
-    void reset() override
-    {
-        value = initial_value;
-        this->was_parsed = false;
-    }
-
-    std::runtime_error argument_parse_error(const std::string& input,
-                                           const std::string& constraint = {}) const
-    {
-        std::string expected = display_type();
-        if (!constraint.empty())
-            expected += " " + constraint;
-        return std::runtime_error("Invalid value '" + input + "' for argument '" +
-                                  format_argument_name(this->arg_type, this->long_opt) +
-                                  "': expected " + expected + ".");
-    }
-
-  protected:
-    void initialize_value(const T& initial)
-    {
-        value = initial;
-        initial_value = initial;
-    }
-};
-
-template <typename T, typename U = void>
-class Argument : public ArgumentValueBase<Argument<T, U>, T>
-{
-  public:
-    U constraint;
-
-    Argument() = default;
-    Argument(const T& initial, const U& value_constraint) : Argument()
-    {
-        this->initialize_value(initial);
-        constraint = value_constraint;
-    }
-
-    void from_string(const std::string& str) override
-    {
-        try
-        {
-            this->value = parse_value<T>(str);
-        }
-        catch (const std::bad_alloc&)
-        {
-            throw;
-        }
-        catch (const std::exception&)
-        {
-            throw this->argument_parse_error(str);
-        }
-        if (!constraint.check(this->value))
-            throw this->argument_parse_error(str, format_constraint(constraint.desc()));
-    }
-
-    void append_repeatable(const std::string& str) override
-    {
-        try
-        {
-            append_value<T>(str);
-        }
-        catch (const std::bad_alloc&)
-        {
-            throw;
-        }
-        catch (const std::exception&)
-        {
-            throw this->argument_parse_error(str);
-        }
-    }
-
-  private:
-    template <typename Q>
-    typename std::enable_if<is_appendable<Q>::value, void>::type append_value(const std::string& str)
-    {
-        this->value.push_back(parse_value<typename Q::value_type>(str));
-    }
-
-    template <typename Q>
-    typename std::enable_if<!is_appendable<Q>::value, void>::type append_value(const std::string&)
-    {
-        throw std::runtime_error("Argument '--" + this->long_opt +
-                                 "' is marked repeatable but its type does not support push_back");
-    }
-};
-
-template <typename T>
-class Argument<T, void> : public ArgumentValueBase<Argument<T, void>, T>
-{
-  public:
-    Argument() = default;
-    explicit Argument(const T& initial) : Argument()
-    {
-        this->initialize_value(initial);
-    }
-
-    void from_string(const std::string& str) override
-    {
-        try
-        {
-            assign_value<T>(str);
-        }
-        catch (const std::bad_alloc&)
-        {
-            throw;
-        }
-        catch (const std::exception&)
-        {
-            throw this->argument_parse_error(str);
-        }
-    }
-
-    void append_repeatable(const std::string& str) override
-    {
-        try
-        {
-            append_value<T>(str);
-        }
-        catch (const std::bad_alloc&)
-        {
-            throw;
-        }
-        catch (const std::exception&)
-        {
-            throw this->argument_parse_error(str);
-        }
-    }
-
-  private:
-    template <typename Q>
-    typename std::enable_if<!is_appendable<Q>::value, void>::type assign_value(const std::string& str)
-    {
-        this->value = parse_value<Q>(str);
-    }
-
-    template <typename Q>
-    typename std::enable_if<is_appendable<Q>::value, void>::type assign_value(const std::string& str)
-    {
-        this->value.clear();
-        this->value.push_back(parse_value<typename Q::value_type>(str));
-    }
-
-    template <typename Q>
-    typename std::enable_if<is_appendable<Q>::value, void>::type append_value(const std::string& str)
-    {
-        this->value.push_back(parse_value<typename Q::value_type>(str));
-    }
-
-    template <typename Q>
-    typename std::enable_if<!is_appendable<Q>::value, void>::type append_value(const std::string&)
-    {
-        throw std::runtime_error("Argument '--" + this->long_opt +
-                                 "' is marked repeatable but its type does not support push_back");
-    }
-};
-
-inline bool is_presence_flag(const ArgumentBase& argument)
-{
-    return argument.arg_type == ArgType::Flag && !argument.is_helparg && !argument.is_versionarg &&
-           typeid(argument) == typeid(Argument<bool>);
+    if (std::is_signed<U>::value && static_cast<std::intmax_t>(value) < 0)
+        return std::is_signed<T>::value &&
+               static_cast<std::intmax_t>(value) >= static_cast<std::intmax_t>(std::numeric_limits<T>::lowest());
+    return static_cast<std::uintmax_t>(value) <= static_cast<std::uintmax_t>((std::numeric_limits<T>::max)());
 }
 
-struct ArgumentConstraintValidator;
+template <typename T, typename U>
+typename std::enable_if<std::is_integral<T>::value && std::is_floating_point<U>::value, bool>::type
+is_representable(U value)
+{
+    // The exclusive power-of-two bound stays exact even if max() rounds up as a float.
+    const auto limit = std::ldexp(1.0L, std::numeric_limits<T>::digits);
+    return std::isfinite(value) && std::trunc(value) == value &&
+           value >= static_cast<long double>(std::numeric_limits<T>::lowest()) && value < limit;
+}
+
+template <typename T, typename U>
+typename std::enable_if<std::is_floating_point<T>::value && std::is_integral<U>::value, bool>::type
+is_representable(U value)
+{
+    const auto converted = static_cast<T>(value);
+    return is_representable<U>(converted) && static_cast<U>(converted) == value;
+}
+
+template <typename T, typename U>
+typename std::enable_if<std::is_floating_point<T>::value && std::is_floating_point<U>::value, bool>::type
+is_representable(U value)
+{
+    return std::isfinite(value) && std::fabs(value) <= (std::numeric_limits<T>::max)() &&
+           static_cast<U>(static_cast<T>(value)) == value;
+}
+
+template <typename T, typename U>
+T numeric_default(U value)
+{
+    if (!is_representable<T>(value))
+        throw std::runtime_error("Default value '" + format_value(value) + "' cannot be represented exactly as " +
+                                 TypeName<T>::name() + ".");
+    return static_cast<T>(value);
+}
+
+struct ConstraintValidator;
 
 }  // namespace detail
 
-#ifndef ARGUMENTS_PARSER_API_TYPES_DEFINED
-#define ARGUMENTS_PARSER_API_TYPES_DEFINED
 template <typename T>
 class Range
 {
-    friend struct detail::ArgumentConstraintValidator;
+    friend struct detail::ConstraintValidator;
 
     T min_value, max_value;
     BoundType type;
@@ -705,12 +567,16 @@ class Range
         return false;
     }
 
-    std::string desc() const
+    std::string desc() const { return " Range: " + bounds(); }
+
+  private:
+    friend std::string format_constraint(const Range& range) { return "in range " + range.bounds(); }
+
+    std::string bounds() const
     {
-        std::string left = (type == BoundType::Closed || type == BoundType::RightOpen) ? "[" : "(";
-        std::string right = (type == BoundType::Closed || type == BoundType::LeftOpen) ? "]" : ")";
-        return " Range: " + left + detail::format_value(min_value) + ", " +
-               detail::format_value(max_value) + right;
+        const char* left = (type == BoundType::Closed || type == BoundType::RightOpen) ? "[" : "(";
+        const char* right = (type == BoundType::Closed || type == BoundType::LeftOpen) ? "]" : ")";
+        return left + detail::format_value(min_value) + ", " + detail::format_value(max_value) + right;
     }
 };
 
@@ -720,19 +586,21 @@ struct Choices
     std::vector<T> values;
     bool check(const T& v) const { return std::find(values.begin(), values.end(), v) != values.end(); }
 
-    std::string desc() const
+    std::string desc() const { return " Choices: " + options(); }
+
+  private:
+    friend std::string format_constraint(const Choices& choices) { return "one of " + choices.options(); }
+
+    std::string options() const
     {
-        std::string s = " Choices: {";
+        std::string result = "{";
         for (size_t i = 0; i < values.size(); ++i)
         {
-            s += detail::format_value(values[i]);
-            if (i + 1 < values.size())
-            {
-                s += ", ";
-            }
+            if (i)
+                result += ", ";
+            result += detail::format_value(values[i]);
         }
-        s += "}";
-        return s;
+        return result + "}";
     }
 };
 
@@ -746,80 +614,90 @@ class Expected
 
   public:
     Expected() : is_explicit(false), value() {}
-    Expected(const T& v) : is_explicit(true), value(v) {}
+    template <typename U = T, typename std::enable_if<!std::is_arithmetic<U>::value, int>::type = 0>
+    Expected(const T& v) : is_explicit(true), value(v)
+    {
+    }
+
+    template <typename U, typename std::enable_if<std::is_arithmetic<T>::value &&
+                                                     std::is_arithmetic<U>::value, int>::type = 0>
+    Expected(U v) : is_explicit(true), value(detail::numeric_default<T>(v))
+    {
+    }
+
     template <typename Text,
               typename std::enable_if<std::is_convertible<const Text&, const char*>::value &&
                                           std::is_constructible<T, const char*>::value, int>::type = 0>
-    Expected(const Text& text) : is_explicit(true), value(default_from_text(text, std::is_same<T, bool>())) {}
+    Expected(const Text& text) : is_explicit(true), value(detail::parse_value<T>(static_cast<const char*>(text)))
+    {
+    }
 
     bool has_value() const { return is_explicit; }
     T get() const { return value; }
-
-  private:
-    static const char* default_from_text(const char* text, std::false_type)
-    {
-        if (!text)
-            throw std::runtime_error("A text default cannot be null.");
-        return text;
-    }
-
-    static bool default_from_text(const char* text, std::true_type)
-    {
-        return detail::parse_value<bool>(default_from_text(text, std::false_type()));
-    }
 };
-#endif
 
 namespace detail
 {
 
-struct ArgumentConstraintValidator
+template <typename Constraint>
+std::string format_constraint(const Constraint& constraint)
 {
-    template <typename Constraint>
+    const std::string description = constraint.desc();
+    const auto first = description.find_first_not_of(' ');
+    return "satisfying " + (first == std::string::npos ? std::string() : description.substr(first));
+}
+
+struct ConstraintValidator
+{
+    template <typename Value, typename Constraint>
     static void validate(const Constraint&)
     {
     }
 
-    template <typename T>
+    template <typename Value, typename T>
     static void validate(const Range<T>& range)
     {
+        static_assert(std::is_same<Value, T>::value, "Range element type must match the argument type.");
         if (!(range.min_value <= range.max_value) ||
             (range.type != BoundType::Closed && !(range.min_value < range.max_value)))
             throw std::runtime_error("Range constraint has empty or reversed bounds.");
-        if (!contains_finite_value(range, std::is_floating_point<T>{}))
-            throw std::runtime_error("Range constraint has no finite value.");
+        validate_finite_values(range, std::is_floating_point<T>{});
         if (range.type == BoundType::Open && !has_interior_value(range.min_value, range.max_value))
             throw std::runtime_error("Open range constraint has no representable value.");
     }
 
-    template <typename T>
+    template <typename Value, typename T>
     static void validate(const Choices<T>& choices)
     {
+        static_assert(std::is_same<Value, T>::value, "Choices element type must match the argument type.");
         if (choices.values.empty())
             throw std::runtime_error("Choices constraint must contain at least one value.");
-        if (!contains_finite_value(choices, std::is_floating_point<T>{}))
-            throw std::runtime_error("Choices constraint must contain at least one finite value.");
+        validate_finite_values(choices, std::is_floating_point<T>{});
     }
 
   private:
     template <typename Constraint>
-    static bool contains_finite_value(const Constraint&, std::false_type)
+    static void validate_finite_values(const Constraint&, std::false_type)
     {
-        return true;
     }
 
     template <typename T>
-    static bool contains_finite_value(const Range<T>& range, std::true_type)
+    static void validate_finite_values(const Range<T>& range, std::true_type)
     {
-        return (std::isfinite(range.min_value) && std::isfinite(range.max_value)) ||
-               range.check(std::numeric_limits<T>::lowest()) ||
-               range.check((std::numeric_limits<T>::max)());
+        if ((std::isfinite(range.min_value) && std::isfinite(range.max_value)) ||
+            range.check(std::numeric_limits<T>::lowest()) || range.check((std::numeric_limits<T>::max)()))
+            return;
+        throw std::runtime_error("Range constraint has no finite value.");
     }
 
     template <typename T>
-    static bool contains_finite_value(const Choices<T>& choices, std::true_type)
+    static void validate_finite_values(const Choices<T>& choices, std::true_type)
     {
-        return std::any_of(choices.values.begin(), choices.values.end(), [](T value) { return std::isfinite(value); });
+        for (const auto value : choices.values)
+        {
+            if (!std::isfinite(value))
+                throw std::runtime_error("Choices constraint must contain only finite values.");
+        }
     }
 
     template <typename T>
@@ -844,143 +722,441 @@ struct ArgumentConstraintValidator
     }
 };
 
-using ArgumentMap = std::unordered_map<std::string, std::unique_ptr<ArgumentBase>>;
-using ShortOptionMap = std::unordered_map<char, std::string>;
-
-// Count UTF-8 code points in a valid name. Zero indicates an invalid or empty name.
-inline std::size_t argument_name_length(const std::string& name)
+class ArgumentBase
 {
+  public:
+    ArgumentBase() = default;
+    virtual ~ArgumentBase() = default;
+    ArgumentBase(const ArgumentBase&) = default;
+    ArgumentBase& operator=(const ArgumentBase&) = default;
+    ArgumentBase(ArgumentBase&&) = default;
+    ArgumentBase& operator=(ArgumentBase&&) = default;
+    char short_opt = '\0';
+    std::string long_opt;
+    std::string help;
+    ArgType arg_type = ArgType::Option;
+    bool required = false;
+    bool has_default = false;  // true if a default value was provided at registration
+    bool was_parsed = false;   // true if the user supplied this argument on the command line
+    bool deprecated = false;
+    bool is_help_option = false;
+    bool is_version_option = false;
+    bool is_repeatable = false;
+
+    virtual void from_string(const std::string& value) = 0;
+    virtual void append_repeatable(const std::string& value) = 0;
+    virtual std::string type_name(TypeFormat format = TypeFormat::CommandLine) const = 0;
+    virtual void reset() = 0;
+    virtual std::string default_value() const = 0;
+};
+
+inline bool is_presence_flag(const ArgumentBase& argument);
+
+template <typename T>
+class TypedArgument : public ArgumentBase
+{
+  public:
+    explicit TypedArgument(const T& initial) : value(initial), initial_value(initial) {}
+
+    void from_string(const std::string& str) override { value = parse<T>(str); }
+
+    void append_repeatable(const std::string& str) override { append_value<T>(str); }
+
+    const T& get_value() const { return value; }
+
+    std::string default_value() const override { return format_value(initial_value); }
+
+    std::string type_name(TypeFormat format) const override
+    {
+        return format == TypeFormat::Cpp ? CppTypeName<T>::name() : TypeName<T>::name();
+    }
+
+    void reset() override
+    {
+        value = initial_value;
+        this->was_parsed = false;
+    }
+
+  protected:
+    T value;
+
+    template <typename U>
+    U parse(const std::string& str) const
+    {
+        try
+        {
+            return parse_value<U>(str);
+        }
+        catch (const std::bad_alloc&)
+        {
+            throw;
+        }
+        catch (const std::exception&)
+        {
+            throw argument_parse_error(str);
+        }
+    }
+
+    std::runtime_error argument_parse_error(const std::string& input,
+                                           const std::string& constraint = {}) const
+    {
+        std::string expected = TypeName<T>::name();
+        if (!constraint.empty())
+            expected += " " + constraint;
+        return std::runtime_error("Invalid value '" + input + "' for argument '" +
+                                  format_argument_name(this->arg_type, this->long_opt) +
+                                  "': expected " + expected + ".");
+    }
+
+  private:
+    const T initial_value;
+
+    template <typename Q>
+    typename std::enable_if<is_appendable<Q>::value, void>::type append_value(const std::string& str)
+    {
+        value.push_back(parse<typename Q::value_type>(str));
+    }
+
+    template <typename Q>
+    typename std::enable_if<!is_appendable<Q>::value, void>::type append_value(const std::string&)
+    {
+        throw std::logic_error("Cannot append to a scalar argument.");
+    }
+};
+
+template <>
+inline const bool& TypedArgument<bool>::get_value() const
+{
+    return was_parsed && is_presence_flag(*this) ? was_parsed : value;
+}
+
+template <typename T, typename U = void>
+class Argument : public TypedArgument<T>
+{
+  public:
+    Argument(const T& initial, const U& constraint) : TypedArgument<T>(initial)
+    {
+        // Constraints may support assignment without a copy constructor.
+        constraint_ = constraint;
+    }
+
+    void from_string(const std::string& str) override
+    {
+        T candidate = this->template parse<T>(str);
+        if (!constraint_.check(candidate))
+            throw this->argument_parse_error(str, format_constraint(constraint_));
+        this->value = std::move(candidate);
+    }
+
+  private:
+    U constraint_;
+};
+
+template <typename T>
+class Argument<T, void> : public TypedArgument<T>
+{
+  public:
+    explicit Argument(const T& initial) : TypedArgument<T>(initial) {}
+};
+
+inline bool is_presence_flag(const ArgumentBase& argument)
+{
+    return argument.arg_type == ArgType::Flag && !argument.is_help_option && !argument.is_version_option &&
+           typeid(argument) == typeid(Argument<bool>);
+}
+
+enum class NameKind
+{
+    LongOption,
+    Positional,
+    Command
+};
+
+// Consume one UTF-8 scalar, or one invalid byte. NUL is invalid in a name.
+inline std::uint32_t decode_utf8(const std::string& text, std::size_t& index)
+{
+    const auto lead = static_cast<unsigned char>(text[index++]);
+    if (lead < 0x80)
+        return lead;
+    if (lead < 0xc2 || lead > 0xf4)
+        return 0;
+
+    const unsigned width = lead < 0xe0 ? 2 : lead < 0xf0 ? 3 : 4;
+    if (width - 1 > text.size() - index)
+        return 0;
+
+    std::uint32_t code = lead & (0x7f >> width);
+    for (unsigned offset = 0; offset < width - 1; ++offset)
+    {
+        const auto byte = static_cast<unsigned char>(text[index + offset]);
+        if ((byte & 0xc0) != 0x80)
+            return 0;
+        code = (code << 6) | (byte & 0x3f);
+    }
+    constexpr std::uint32_t minimum[] = {0x80, 0x800, 0x10000};
+    if (code < minimum[width - 2] || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff))
+        return 0;
+
+    index += width - 1;
+    return code;
+}
+
+inline std::string short_option_spelling(const std::string& token, std::size_t offset)
+{
+    auto end = offset;
+    const auto code = decode_utf8(token, end);
+    if (code < 0x20 || (code >= 0x7f && code <= 0x9f))
+        return "-" + format_value(token[offset]);
+    return "-" + token.substr(offset, end - offset);
+}
+
+inline void validate_argument_name(const std::string& name, NameKind kind)
+{
+    const bool command = kind == NameKind::Command;
+    if (name.empty())
+        throw std::runtime_error(command ? "Command name cannot be empty." : "Long option cannot be empty.");
+
+    const char* invalid_name = command ? "Invalid command name." : "Invalid long option name.";
+    if (name.front() == '-')
+        throw std::runtime_error(invalid_name);
+
     std::size_t length = 0;
     for (std::size_t index = 0; index < name.size(); ++length)
     {
-        const auto lead = static_cast<unsigned char>(name[index++]);
-        if (lead <= ' ' || lead == '=' || lead == 0x7f)
-            return 0;
-        if (lead < 0x80)
-            continue;
-
-        unsigned int width = 2;
-        if (lead >= 0xf0)
-            width = 4;
-        else if (lead >= 0xe0)
-            width = 3;
-        if (lead < 0xc2 || lead > 0xf4 || width - 1 > name.size() - index)
-            return 0;
-
-        std::uint32_t code_point = lead & (0x7f >> width);
-        for (unsigned int offset = 1; offset < width; ++offset)
-        {
-            const auto byte = static_cast<unsigned char>(name[index++]);
-            if ((byte & 0xc0) != 0x80)
-                return 0;
-            code_point = (code_point << 6) | (byte & 0x3f);
-        }
-
-        // Exclude C1 controls, overlong encodings, surrogates and out-of-range code points.
-        const std::uint32_t minimum[] = {0xa0, 0x800, 0x10000};
-        if (code_point < minimum[width - 2] || code_point > 0x10ffff ||
-            (code_point >= 0xd800 && code_point <= 0xdfff))
-            return 0;
+        const auto code = decode_utf8(name, index);
+        if (code <= ' ' || code == '=' || (code >= 0x7f && code <= 0x9f))
+            throw std::runtime_error(invalid_name);
     }
-    return length;
+
+    if (length == 1 && kind == NameKind::LongOption)
+        throw std::runtime_error("Long option names must contain at least two characters.");
 }
 
 inline void validate_argument_format(char short_opt, const std::string& long_opt, ArgType type)
 {
-    if (long_opt.empty())
-        throw std::runtime_error("Long option cannot be empty.");
-    const auto length = argument_name_length(long_opt);
-    if (long_opt.front() == '-' || length == 0)
-        throw std::runtime_error("Invalid long option name.");
-    if (length == 1 && !is_positional_type(type))
-        throw std::runtime_error("Long option names must contain at least two characters.");
+    validate_argument_name(long_opt, is_positional_type(type) ? NameKind::Positional : NameKind::LongOption);
 
     if (short_opt == '\0')
         return;
 
     const auto character = static_cast<unsigned char>(short_opt);
-    if (short_opt == '-' || short_opt == '=' || !std::isprint(character) || std::isspace(character))
+    if (short_opt == '-' || short_opt == '=' || character <= ' ' || character >= 0x7f)
         throw std::runtime_error("Invalid short option name.");
-}
-
-inline void validate_argument_availability(const ArgumentMap& arguments, const ShortOptionMap& short_options,
-                                           char short_opt, const std::string& long_opt)
-{
-    if (short_opt != '\0' && short_options.count(short_opt))
-        throw std::runtime_error("Short option '" + std::string(1, short_opt) + "' already exists.");
-    if (arguments.count(long_opt))
-        throw std::runtime_error("Long option '" + long_opt + "' already exists.");
-}
-
-inline void validate_short_option_compatibility(char short_opt, const std::string& long_opt, ArgType type)
-{
-    if (is_positional_type(type) && short_opt != '\0')
+    if (is_positional_type(type))
         throw std::runtime_error("Positional argument '" + long_opt + "' cannot have a short option.");
-    if (is_numeric_value_prefix(short_opt))
+    if (is_digit_or_decimal_point(short_opt))
         throw std::runtime_error("Short option '-" + std::string(1, short_opt) + "' conflicts with numeric values.");
 }
 
-inline void validate_positional_order(const ArgumentMap& arguments, const std::vector<std::string>& positionals,
-                                      const std::string& long_opt, bool required)
+class ArgumentRegistry
 {
-    if (required)
+  public:
+    template <typename T>
+    void register_argument(const char short_opt, const std::string& long_opt, ArgType type, const std::string& help,
+                           const Expected<T>& expected, bool required, bool is_help_option, bool is_repeatable)
     {
-        for (const auto& name : positionals)
+        if (is_help_option && type != ArgType::Flag)
+            throw std::runtime_error("Help option '--" + long_opt + "' must be a flag.");
+        if (is_repeatable && !is_appendable<T>::value)
+            throw std::runtime_error("Repeatable argument '" + long_opt + "' must use a sequence type.");
+
+        std::unique_ptr<ArgumentBase> argument(new Argument<T>(expected.get()));
+        argument->is_help_option = is_help_option;
+        argument->is_repeatable = is_repeatable;
+        insert_argument(std::move(argument), short_opt, long_opt, type, help, expected.has_value(), required);
+    }
+
+    template <typename T, typename U>
+    void register_argument(const char short_opt, const std::string& long_opt, ArgType type, const std::string& help,
+                           const Expected<T>& expected, const U& constraint, bool required)
+    {
+        detail::ConstraintValidator::validate<T>(constraint);
+        const auto initial = expected.get();
+        if (expected.has_value() && !constraint.check(initial))
         {
-            if (!arguments.at(name)->required)
-                throw std::runtime_error("Required positional argument '" + long_opt +
-                                         "' cannot follow optional positional argument '" + name + "'.");
+            throw std::runtime_error("Invalid default value '" + format_value(initial) + "' for argument '" +
+                                     format_argument_name(type, long_opt) + "': expected " + TypeName<T>::name() +
+                                     " " + format_constraint(constraint) + ".");
+        }
+        std::unique_ptr<ArgumentBase> argument(new Argument<T, U>(initial, constraint));
+        insert_argument(std::move(argument), short_opt, long_opt, type, help + constraint.desc(),
+                        expected.has_value(), required);
+    }
+
+    void register_version(char short_opt, const std::string& long_opt, const std::string& help)
+    {
+        std::unique_ptr<ArgumentBase> argument(new Argument<bool>(false));
+        argument->is_version_option = true;
+        insert_argument(std::move(argument), short_opt, long_opt, ArgType::Flag, help, false, false);
+    }
+
+    const std::vector<ArgumentBase*>& order() const { return order_; }
+    const std::vector<ArgumentBase*>& positionals() const { return positionals_; }
+
+    ArgumentBase* find_long_option(const std::string& name) const
+    {
+        auto* argument = find(name);
+        return argument && !is_positional_type(argument->arg_type) ? argument : nullptr;
+    }
+
+    ArgumentBase* find_short_option(char name) const
+    {
+        const auto it = short_options_.find(name);
+        return it == short_options_.end() ? nullptr : it->second;
+    }
+
+    bool exists(const std::string& name) const { return find(name) != nullptr; }
+    bool exists(char alias) const { return find_short_option(alias) != nullptr; }
+
+    bool was_set(const std::string& name) const
+    {
+        const auto* argument = find(name);
+        return argument && argument->was_parsed;
+    }
+
+    bool was_set(char alias) const
+    {
+        const auto* argument = find_short_option(alias);
+        return argument && argument->was_parsed;
+    }
+
+    template <typename T>
+    T get(const std::string& name) const
+    {
+        auto* argument = find(name);
+        if (!argument && name.size() == 1)
+            return get<T>(name.front());
+        const auto type = argument ? argument->arg_type : ArgType::Option;
+        return get_argument_value<T>(argument, format_argument_name(type, name));
+    }
+
+    template <typename T>
+    T get(char alias) const
+    {
+        return get_argument_value<T>(find_short_option(alias), std::string("-") + alias);
+    }
+
+    bool deprecate(const std::string& name) { return deprecate_argument(find(name)); }
+    bool deprecate(char alias) { return deprecate_argument(find_short_option(alias)); }
+
+    bool has_required_arguments() const
+    {
+        return std::any_of(order_.begin(), order_.end(), [](const ArgumentBase* arg) { return arg->required; });
+    }
+
+    bool has_help_option() const
+    {
+        return std::any_of(order_.begin(), order_.end(), [](const ArgumentBase* arg) {
+            return arg->is_help_option && !arg->deprecated;
+        });
+    }
+
+  private:
+    ArgumentBase* find(const std::string& name) const
+    {
+        const auto it = arguments_.find(name);
+        return it == arguments_.end() ? nullptr : it->second.get();
+    }
+
+    bool deprecate_argument(ArgumentBase* argument)
+    {
+        if (!argument)
+            return false;
+        if (argument->required)
+        {
+            const auto name = format_argument_name(argument->arg_type, argument->long_opt);
+            throw std::runtime_error("Required argument '" + name + "' cannot be deprecated.");
+        }
+        if (is_positional_type(argument->arg_type) && positionals_.back() != argument)
+            throw std::runtime_error("Only the final positional argument can be deprecated.");
+        argument->deprecated = true;
+        return true;
+    }
+
+    template <typename T>
+    static T get_argument_value(const ArgumentBase* argument, const std::string& key)
+    {
+        if (!argument)
+            throw std::runtime_error("Argument not found: " + key);
+        using ValueType = typename std::remove_cv<T>::type;
+        const auto* typed = dynamic_cast<const TypedArgument<ValueType>*>(argument);
+        if (!typed)
+        {
+            const auto types = "expected " + CppTypeName<ValueType>::name() +
+                               ", got " + argument->type_name(TypeFormat::Cpp);
+            if (is_positional_type(argument->arg_type))
+                throw std::runtime_error("Type mismatch for positional argument '" + key + "': " + types + ".");
+            throw std::runtime_error("Argument type mismatch: " + key + ", " + types);
+        }
+
+        return typed->get_value();
+    }
+
+    void validate_positional_order(const std::string& name, bool required) const
+    {
+        if (positionals_.empty())
+            return;
+        const auto& previous = *positionals_.back();
+        if (required && !previous.required)
+            throw std::runtime_error("Required positional argument '" + name +
+                                     "' cannot follow optional positional argument '" + previous.long_opt + "'.");
+        if (previous.is_repeatable)
+            throw std::runtime_error("Cannot register positional argument '" + name +
+                                     "' after variadic positional argument '" + previous.long_opt + "'.");
+        if (previous.deprecated)
+            throw std::runtime_error("Cannot register positional argument '" + name +
+                                     "' after deprecated positional argument '" + previous.long_opt + "'.");
+    }
+
+    void insert_argument(std::unique_ptr<ArgumentBase> argument, char short_opt, const std::string& long_opt,
+                         ArgType type, const std::string& help, bool has_default, bool required)
+    {
+        validate_argument_format(short_opt, long_opt, type);
+        if (exists(short_opt))
+            throw std::runtime_error("Short option '" + std::string(1, short_opt) + "' already exists.");
+        if (exists(long_opt))
+            throw std::runtime_error("Long option '" + long_opt + "' already exists.");
+        if (type == ArgType::Flag && required)
+            throw std::runtime_error("Flag argument '--" + long_opt + "' cannot be required.");
+        if (type == ArgType::Flag && !dynamic_cast<TypedArgument<bool>*>(argument.get()))
+            throw std::runtime_error("Flag argument '--" + long_opt + "' must use bool.");
+        if (is_positional_type(type))
+            validate_positional_order(long_opt, required);
+
+        argument->short_opt = short_opt;
+        argument->long_opt = long_opt;
+        argument->help = help;
+        argument->arg_type = type;
+        argument->required = required;
+        argument->has_default = has_default;
+
+        const auto entry = arguments_.emplace(long_opt, std::move(argument)).first;
+        auto* stored = entry->second.get();
+        const auto positional_count = positionals_.size();
+        try
+        {
+            if (short_opt != '\0')
+                short_options_.emplace(short_opt, stored);
+            if (is_positional_type(type))
+                positionals_.push_back(stored);
+            order_.push_back(stored);
+        }
+        catch (...)
+        {
+            if (positionals_.size() != positional_count)
+                positionals_.pop_back();
+            short_options_.erase(short_opt);
+            arguments_.erase(entry);
+            throw;
         }
     }
-    if (positionals.empty())
-        return;
 
-    const auto& previous = *arguments.at(positionals.back());
-    if (previous.is_variadic)
-        throw std::runtime_error("Cannot register positional argument '" + long_opt +
-                                 "' after variadic positional argument '" + previous.long_opt + "'.");
-    if (previous.deprecated)
-        throw std::runtime_error("Cannot register positional argument '" + long_opt +
-                                 "' after deprecated positional argument '" + previous.long_opt + "'.");
-}
-
-template <typename T>
-void validate_argument_type(const ArgumentBase& argument, const std::string& name, ArgType type, bool repeatable)
-{
-    if (type == ArgType::Flag && argument.get_type() != typeid(bool))
-        throw std::runtime_error("Flag argument '--" + name + "' must use bool.");
-    if (repeatable && !is_appendable<T>::value)
-        throw std::runtime_error("Repeatable argument '" + name + "' must use a sequence type.");
-}
-
-inline void insert_argument(ArgumentMap& arguments, ShortOptionMap& short_options,
-                            std::vector<std::string>& order, std::vector<std::string>& positionals,
-                            std::unique_ptr<ArgumentBase> argument)
-{
-    const char short_opt = argument->short_opt;
-    const bool is_positional = is_positional_type(argument->arg_type);
-    const auto positional_count = positionals.size();
-    const auto entry = arguments.emplace(argument->long_opt, std::move(argument)).first;
-    const std::string& name = entry->first;
-
-    try
-    {
-        if (short_opt != '\0')
-            short_options.emplace(short_opt, name);
-        if (is_positional)
-            positionals.push_back(name);
-        order.push_back(name);
-    }
-    catch (...)
-    {
-        if (positionals.size() != positional_count)
-            positionals.pop_back();
-        if (short_opt != '\0')
-            short_options.erase(short_opt);
-        arguments.erase(entry);
-        throw;
-    }
-}
+    // Only arguments_ owns the objects. Index pointers remain stable across rehashes.
+    std::unordered_map<std::string, std::unique_ptr<ArgumentBase>> arguments_;
+    std::unordered_map<char, ArgumentBase*> short_options_;
+    std::vector<ArgumentBase*> order_;
+    std::vector<ArgumentBase*> positionals_;
+};
 
 enum class ParseResult
 {
@@ -994,24 +1170,11 @@ inline void validate_argv(int argc, char* const argv[])
     if (argc <= 0 || argv == nullptr || argv[0] == nullptr)
         throw std::runtime_error("Invalid argc/argv passed to parse_args.");
 
-    for (int index = 0; index < argc; ++index)
+    for (int index = 1; index < argc; ++index)
     {
         if (argv[index] == nullptr)
             throw std::runtime_error("Invalid null argument in argv.");
     }
-}
-
-inline void deprecate_argument(ArgumentBase& argument, const std::vector<std::string>& positionals)
-{
-    if (argument.required)
-    {
-        const char* prefix = is_positional_type(argument.arg_type) ? "" : "--";
-        throw std::runtime_error(std::string("Required argument '") + prefix + argument.long_opt +
-                                 "' cannot be deprecated.");
-    }
-    if (is_positional_type(argument.arg_type) && !positionals.empty() && positionals.back() != argument.long_opt)
-        throw std::runtime_error("Only the final positional argument can be deprecated.");
-    argument.deprecated = true;
 }
 
 inline void validate_argument_occurrence(const ArgumentBase& argument)
@@ -1026,135 +1189,78 @@ inline void validate_argument_occurrence(const ArgumentBase& argument)
         throw std::runtime_error("Argument '--" + argument.long_opt + "' was provided more than once.");
 }
 
-inline void print_argument_description(std::ostream& out, const ArgumentBase& argument)
-{
-    if (argument.deprecated)
-        out << "[Deprecated] ";
-    out << argument.help;
-    if (argument.has_default && argument.arg_type != ArgType::Flag)
-        out << " (default: " << argument.format_default_value() << ")";
-}
-
-inline std::vector<std::string> argument_display_order(const ArgumentMap& arguments,
-                                                      const std::vector<std::string>& order)
-{
-    auto display_order = order;
-    std::stable_partition(display_order.begin(), display_order.end(), [&](const std::string& name) {
-        return !arguments.at(name)->is_helparg;
-    });
-    return display_order;
-}
-
-inline ArgumentBase* find_long_option(const ArgumentMap& arguments, const std::string& name)
-{
-    const auto it = arguments.find(name);
-    if (it == arguments.end() || is_positional_type(it->second->arg_type))
-        return nullptr;
-    return it->second.get();
-}
-
-inline ArgumentBase* find_short_option(const ArgumentMap& arguments, const ShortOptionMap& short_to_long,
-                                       char name)
-{
-    const auto it = short_to_long.find(name);
-    return it == short_to_long.end() ? nullptr : arguments.at(it->second).get();
-}
-
-template <typename T>
-T get_argument_value(ArgumentBase* argument, const std::string& key)
-{
-    if (!argument)
-        throw std::runtime_error("Argument not found: " + key);
-    if (argument->get_type() != typeid(T))
-    {
-        using ValueType = typename std::remove_cv<T>::type;
-        const std::string types = "expected " + TypeName<ValueType>::name() + ", got " + argument->display_type();
-        if (is_positional_type(argument->arg_type))
-            throw std::runtime_error("Type mismatch for positional argument '" + key + "': " + types + ".");
-        throw std::runtime_error("Argument type mismatch: " + key + ", " + types);
-    }
-
-    void* value = argument->was_parsed && is_presence_flag(*argument)
-                      ? &argument->was_parsed : argument->get_value();
-    if (!value)
-        throw std::runtime_error("Argument value is null: " + key);
-    return *static_cast<T*>(value);
-}
-
-template <typename T>
-T get_argument_value(const ArgumentMap& arguments, const ShortOptionMap& short_options, char short_opt)
-{
-    return get_argument_value<T>(find_short_option(arguments, short_options, short_opt), std::string("-") + short_opt);
-}
-
-template <typename T>
-T get_argument_value(const ArgumentMap& arguments, const ShortOptionMap& short_options, const std::string& name)
-{
-    const auto it = arguments.find(name);
-    if (it == arguments.end() && name.size() == 1)
-        return get_argument_value<T>(arguments, short_options, name.front());
-
-    auto* argument = it != arguments.end() ? it->second.get() : nullptr;
-    const auto type = argument ? argument->arg_type : ArgType::Option;
-    return get_argument_value<T>(argument, format_argument_name(type, name));
-}
-
-inline bool is_registered_option_token(const ArgumentMap& arguments, const ShortOptionMap& short_to_long,
-                                       const std::string& token)
-{
-    if (is_long_option_token(token))
-    {
-        const auto equals = token.find('=');
-        const auto name = token.substr(2, equals == std::string::npos ? equals : equals - 2);
-        return find_long_option(arguments, name) != nullptr;
-    }
-    return is_short_option_token(token) && short_to_long.find(token[1]) != short_to_long.end();
-}
-
-struct OptionParseResult
-{
-    ParseResult result = ParseResult::Success;
-    std::vector<std::string> positional_values;
-};
-
 class OptionParser
 {
   public:
-    OptionParser(int argc, char* const argv[], const ArgumentMap& arguments, const ShortOptionMap& short_to_long)
-        : argc_(argc), argv_(argv), arguments_(arguments), short_to_long_(short_to_long)
+    OptionParser(int argc, char* const argv[], ArgumentRegistry& registry)
+        : argc_(argc), argv_(argv), registry_(registry)
     {
     }
 
-    OptionParseResult parse()
+    ParseResult parse()
     {
-        OptionParseResult parsed;
-        for (; index_ < argc_; ++index_)
+        for (auto* argument : registry_.order())
+            argument->reset();
+        if (argc_ < 2 && !registry_.has_required_arguments() && registry_.has_help_option())
+            return ParseResult::HelpRequested;
+
+        std::vector<std::string> positionals;
+        for (index_ = 1; index_ < argc_; ++index_)
         {
             const std::string token = argv_[index_];
             if (token == "--")
             {
-                parsed.positional_values.insert(parsed.positional_values.end(), argv_ + index_ + 1, argv_ + argc_);
+                positionals.insert(positionals.end(), argv_ + index_ + 1, argv_ + argc_);
                 break;
             }
+            ParseResult result = ParseResult::Success;
             if (is_long_option_token(token))
-                parsed.result = parse_long_option(token);
+                result = parse_long_option(token);
             else if (is_short_option_token(token))
-                parsed.result = parse_short_options(token);
+                result = parse_short_options(token);
             else
-                parsed.positional_values.push_back(token);
+                positionals.push_back(token);
 
-            if (parsed.result != ParseResult::Success)
-                break;
+            if (result != ParseResult::Success)
+                return result;
         }
-        return parsed;
+
+        parse_positionals(positionals);
+        for (const auto* argument : registry_.order())
+        {
+            if (argument->required && !argument->was_parsed)
+                throw std::runtime_error("Required argument missing: " + argument->long_opt);
+        }
+        return ParseResult::Success;
     }
 
   private:
+    void parse_positionals(const std::vector<std::string>& values)
+    {
+        const auto& positionals = registry_.positionals();
+        if (values.size() > positionals.size() && (positionals.empty() || !positionals.back()->is_repeatable))
+            throw std::runtime_error("Unexpected positional argument: " + values[positionals.size()]);
+
+        for (size_t i = 0; i < positionals.size() && i < values.size(); ++i)
+        {
+            auto& argument = *positionals[i];
+            validate_argument_occurrence(argument);
+            if (argument.is_repeatable)
+            {
+                for (size_t j = i; j < values.size(); ++j)
+                    argument.append_repeatable(values[j]);
+            }
+            else
+                argument.from_string(values[i]);
+            argument.was_parsed = true;
+        }
+    }
+
     ParseResult parse_long_option(const std::string& token)
     {
         const auto equals = token.find('=');
         const auto spelling = token.substr(0, equals);
-        auto* argument = find_long_option(arguments_, spelling.substr(2));
+        auto* argument = registry_.find_long_option(spelling.substr(2));
         if (!argument)
             throw std::runtime_error("Unknown argument: " + spelling);
         const char* value = equals == std::string::npos ? nullptr : token.c_str() + equals + 1;
@@ -1163,9 +1269,9 @@ class OptionParser
 
     ParseResult parse_short_options(const std::string& token)
     {
-        auto* argument = find_short_option(arguments_, short_to_long_, token[1]);
+        auto* argument = registry_.find_short_option(token[1]);
         if (!argument)
-            throw std::runtime_error(std::string("Unknown argument: -") + token[1]);
+            throw std::runtime_error("Unknown argument: " + short_option_spelling(token, 1));
 
         if (token.size() == 2 || argument->arg_type != ArgType::Flag)
         {
@@ -1173,42 +1279,42 @@ class OptionParser
             return parse_option(*argument, token.substr(0, 2), value);
         }
 
+        // Validate the entire cluster before returning a help or version request.
+        ParseResult result = ParseResult::Success;
         for (size_t i = 1; i < token.size(); ++i)
         {
-            const std::string spelling = std::string("-") + token[i];
-            auto* flag = i == 1 ? argument : find_short_option(arguments_, short_to_long_, token[i]);
+            auto* flag = i == 1 ? argument : registry_.find_short_option(token[i]);
             if (!flag)
-                throw std::runtime_error("Unknown short flag: " + spelling);
+                throw std::runtime_error("Unknown short flag: " + short_option_spelling(token, i));
+            const std::string spelling = std::string("-") + token[i];
             if (flag->arg_type != ArgType::Flag)
                 throw std::runtime_error("Only flag arguments can be merged: " + spelling);
-            const auto result = parse_option(*flag, spelling);
-            if (result != ParseResult::Success)
-                return result;
+            const char* value = i + 1 < token.size() && token[i + 1] == '=' ? token.c_str() + i + 2 : nullptr;
+            const auto request = parse_option(*flag, spelling, value);
+            if (result == ParseResult::Success)
+                result = request;
         }
-        return ParseResult::Success;
+        return result;
     }
 
     ParseResult parse_option(ArgumentBase& argument, const std::string& spelling, const char* inline_value = nullptr)
     {
         validate_argument_occurrence(argument);
-        const bool is_flag = argument.arg_type == ArgType::Flag;
-        const bool is_help = argument.is_helparg;
-        const bool is_version = argument.is_versionarg;
-        if (is_flag || (is_long_option_token(spelling) && (is_help || is_version)))
+        if (argument.arg_type == ArgType::Flag)
         {
             if (inline_value)
                 throw std::runtime_error("Flag argument " + spelling + " does not accept a value");
-            if (is_help || is_version)
+            if (argument.is_help_option || argument.is_version_option)
             {
                 argument.was_parsed = true;
-                return is_help ? ParseResult::HelpRequested : ParseResult::VersionRequested;
+                return argument.is_help_option ? ParseResult::HelpRequested : ParseResult::VersionRequested;
             }
             if (!is_presence_flag(argument))
                 argument.from_string(format_value(true));
         }
         else
         {
-            const std::string value = inline_value ? inline_value : parse_option_argument(argument, spelling);
+            const std::string value = inline_value ? inline_value : parse_option_argument(spelling);
             if (argument.is_repeatable)
                 argument.append_repeatable(value);
             else
@@ -1218,76 +1324,144 @@ class OptionParser
         return ParseResult::Success;
     }
 
-    const char* parse_option_argument(const ArgumentBase& argument, const std::string& spelling)
+    const char* parse_option_argument(const std::string& spelling)
     {
         if (index_ + 1 >= argc_)
             throw std::runtime_error("Argument " + spelling + " requires a value");
-        const char* next = argv_[index_ + 1];
-        if (std::strcmp(next, "--") == 0 ||
-            (!accepts_option_token_as_value(argument.display_type()) &&
-             is_registered_option_token(arguments_, short_to_long_, next)))
-            throw std::runtime_error("Argument '" + spelling + "' requires a value before '" + next + "'.");
-        ++index_;
-        return next;
+        return argv_[++index_];
     }
 
     int argc_;
     char* const* argv_;
-    const ArgumentMap& arguments_;
-    const ShortOptionMap& short_to_long_;
+    ArgumentRegistry& registry_;
     int index_ = 1;
 };
 
-inline void validate_positional_count(const ArgumentMap& arguments, const std::vector<std::string>& names,
-                                      const std::vector<std::string>& values)
+// Estimate terminal columns independently of the process locale. Common combining
+// marks occupy no cells, and CJK, fullwidth and most emoji characters occupy two.
+inline std::size_t display_width(const std::string& text)
 {
-    if (values.size() > names.size() && (names.empty() || !arguments.at(names.back())->is_variadic))
-        throw std::runtime_error("Unexpected positional argument: " + values[names.size()]);
+    std::size_t columns = 0;
+    for (std::size_t index = 0; index < text.size();)
+    {
+        const auto c = decode_utf8(text, index);
+        if ((c >= 0x0300 && c <= 0x036f) || (c >= 0x200b && c <= 0x200d) ||
+            (c >= 0xfe00 && c <= 0xfe0f) || (c >= 0x1f3fb && c <= 0x1f3ff))
+            continue;
+        const bool wide = (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf && c != 0x303f) ||
+                          (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff) ||
+                          (c >= 0xfe10 && c <= 0xfe19) || (c >= 0xfe30 && c <= 0xfe6f) ||
+                          (c >= 0xff01 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) ||
+                          (c >= 0x1f300 && c <= 0x1faff) || (c >= 0x20000 && c <= 0x3fffd);
+        columns += wide ? 2 : 1;
+    }
+    return columns;
 }
 
-inline void parse_positionals(const ArgumentMap& arguments, const std::vector<std::string>& names,
-                              const std::vector<std::string>& values)
+// std::setw counts bytes, so add only the missing terminal columns as padding.
+inline int column_width(const std::string& text, std::size_t columns)
 {
-    for (size_t i = 0; i < names.size() && i < values.size(); ++i)
+    const auto width = display_width(text);
+    return stream_width(text.size() + (columns > width ? columns - width : 0));
+}
+
+class HelpFormatter
+{
+  public:
+    explicit HelpFormatter(const ArgumentRegistry& registry) : registry_(registry) {}
+
+    void print_arguments(std::ostream& out) const
     {
-        auto& argument = *arguments.at(names[i]);
-        validate_argument_occurrence(argument);
-        if (argument.is_variadic)
+        for (const auto* argument : registry_.positionals())
         {
-            for (size_t j = i; j < values.size(); ++j)
-                argument.append_repeatable(values[j]);
-            argument.was_parsed = true;
-            break;
+            out << (argument->required ? " <" : " [") << argument->long_opt
+                << (argument->is_repeatable ? "..." : "") << (argument->required ? ">" : "]");
         }
-        argument.from_string(values[i]);
-        argument.was_parsed = true;
-    }
-}
+        out << "\n\n";
 
-inline void validate_required_arguments(const ArgumentMap& arguments)
-{
-    for (const auto& entry : arguments)
-    {
-        const auto& argument = *entry.second;
-        if (argument.required && !argument.was_parsed)
-            throw std::runtime_error("Required argument missing: " + entry.first);
+        size_t name_width = 0;
+        size_t type_width = 0;
+        std::vector<const ArgumentBase*> required, optional;
+        for (const auto* argument : registry_.order())
+        {
+            if (is_positional_type(argument->arg_type))
+                continue;
+            name_width = std::max(name_width, display_width(argument->long_opt));
+            type_width = std::max(type_width, argument->type_name().size());
+            (argument->required ? required : optional).push_back(argument);
+        }
+        std::stable_partition(optional.begin(), optional.end(), [](const ArgumentBase* argument) {
+            return !argument->is_help_option;
+        });
+        print_options(out, "Required arguments", required, name_width, type_width);
+        print_options(out, "Optional arguments", optional, name_width, type_width);
+        print_positionals(out);
     }
-}
+
+  private:
+    static void print_description(std::ostream& out, const ArgumentBase& argument)
+    {
+        if (argument.deprecated)
+            out << "[Deprecated] ";
+        out << argument.help;
+        if (argument.has_default && argument.arg_type != ArgType::Flag)
+            out << " (default: " << argument.default_value() << ")";
+        out << "\n";
+    }
+
+    static void print_options(std::ostream& out, const char* heading,
+                              const std::vector<const ArgumentBase*>& arguments, size_t name_width, size_t type_width)
+    {
+        if (arguments.empty())
+            return;
+        out << heading << ":\n";
+        for (const auto* argument : arguments)
+        {
+            out << "  ";
+            if (argument->short_opt != '\0')
+                out << "-" << argument->short_opt << ", ";
+            else
+                out << "    ";
+            out << "--" << std::setw(column_width(argument->long_opt, name_width)) << std::left << argument->long_opt
+                << "    " << std::setw(stream_width(type_width)) << std::left << argument->type_name() << "    ";
+            print_description(out, *argument);
+        }
+        out << "\n";
+    }
+
+    void print_positionals(std::ostream& out) const
+    {
+        const auto& positionals = registry_.positionals();
+        if (positionals.empty())
+            return;
+        size_t name_width = 0;
+        size_t type_width = 0;
+        for (const auto* argument : positionals)
+        {
+            name_width = std::max(name_width, display_width(argument->long_opt) + (argument->is_repeatable ? 3U : 0U));
+            type_width = std::max(type_width, argument->type_name().size());
+        }
+        out << "Positional arguments:\n";
+        for (const auto* argument : positionals)
+        {
+            const auto name = argument->long_opt + (argument->is_repeatable ? "..." : "");
+            out << "  " << std::setw(column_width(name, name_width)) << std::left << name << "    "
+                << std::setw(stream_width(type_width)) << std::left << argument->type_name() << "    ";
+            print_description(out, *argument);
+        }
+        out << "\n";
+    }
+
+    const ArgumentRegistry& registry_;
+};
 
 }  // namespace detail
 
-#endif  // ARGUMENTS_PARSER_SHARED_DEFINITIONS_INCLUDED
+#endif  // ARGUMENTS_PARSER_CORE_INCLUDED
 
 class ArgumentParser
 {
     using ParseResult = detail::ParseResult;
-
-    // Implementation detail aliases — not part of the public API
-    using ArgumentBase = detail::ArgumentBase;
-    template <typename T, typename U = void>
-    using Argument = detail::Argument<T, U>;
-    template <typename T>
-    using TypeName = detail::TypeName<T>;
 
   public:
     ArgumentParser(const std::string& program_name, const std::string& description)
@@ -1301,25 +1475,15 @@ class ArgumentParser
                       const Expected<T>& expected = Expected<T>(), bool required = false, bool is_help_option = false,
                       bool is_repeatable = false)
     {
-        std::unique_ptr<ArgumentBase> argument(new Argument<T>(expected.get()));
-        register_argument(std::move(argument), short_opt, long_opt, type, help, expected, required, is_help_option,
-                          is_repeatable);
+        registry_.register_argument<T>(short_opt, long_opt, type, help, expected, required, is_help_option,
+                                       is_repeatable);
     }
 
     template <typename T, typename U>
     void add_argument(const char short_opt, const std::string& long_opt, ArgType type, const std::string& help,
                       const Expected<T>& expected = Expected<T>(), const U& constraint = U(), bool required = false)
     {
-        detail::ArgumentConstraintValidator::validate(constraint);
-        if (expected.has_value() && !constraint.check(expected.get()))
-        {
-            throw std::runtime_error("Invalid default value '" + detail::format_value(expected.get()) +
-                                     "' for argument '--" + long_opt + "': expected " + detail::TypeName<T>::name() +
-                                     " " + detail::format_constraint(constraint.desc()) + ".");
-        }
-        std::unique_ptr<ArgumentBase> argument(new Argument<T, U>(expected.get(), constraint));
-        register_argument(std::move(argument), short_opt, long_opt, type, help + constraint.desc(), expected,
-                          required);
+        registry_.register_argument<T, U>(short_opt, long_opt, type, help, expected, constraint, required);
     }
 
     template <typename T>
@@ -1333,15 +1497,8 @@ class ArgumentParser
     template <typename T>
     void add_positional_variadic(const std::string& long_opt, const std::string& help, bool required = false)
     {
-        for (const auto& name : positionals_)
-        {
-            if (arguments_.count(name) && arguments_.at(name)->is_variadic)
-                throw std::runtime_error("Only one variadic positional is allowed; '" + name +
-                                         "' is already variadic.");
-        }
         add_argument<std::vector<T>>('\0', long_opt, ArgType::Positional, help, Expected<std::vector<T>>(), required,
                                      false, true);
-        arguments_[long_opt]->is_variadic = true;
     }
 
     template <typename T>
@@ -1429,36 +1586,48 @@ class ArgumentParser
     void add_version(char short_opt = 'V', const std::string& long_opt = "version",
                      const std::string& help = "Show version information")
     {
-        add_flag(short_opt, long_opt, help);
-        arguments_.at(long_opt)->is_versionarg = true;
+        registry_.register_version(short_opt, long_opt, help);
     }
 
-    bool was_set(const std::string& name) const
-    {
-        auto it = arguments_.find(name);
-        return it != arguments_.end() && it->second->was_parsed;
-    }
-
-    bool was_set(const char short_opt) const
-    {
-        auto it = short_to_long_.find(short_opt);
-        if (it == short_to_long_.end())
-        {
-            return false;
-        }
-        return was_set(it->second);
-    }
+    bool was_set(const std::string& name) const { return registry_.was_set(name); }
+    bool was_set(char short_opt) const { return registry_.was_set(short_opt); }
+    bool exists(const std::string& name) const { return registry_.exists(name); }
+    bool exists(char short_opt) const { return registry_.exists(short_opt); }
+    bool deprecate(const std::string& name) { return registry_.deprecate(name); }
+    bool deprecate(char short_opt) { return registry_.deprecate(short_opt); }
 
     template <typename T>
     T get(const std::string& name) const
     {
-        return detail::get_argument_value<T>(arguments_, short_to_long_, name);
+        return registry_.get<T>(name);
     }
 
     template <typename T>
-    T get(const char short_opt) const
+    T get(char short_opt) const
     {
-        return detail::get_argument_value<T>(arguments_, short_to_long_, short_opt);
+        return registry_.get<T>(short_opt);
+    }
+
+    void set_program_name(const std::string& name) { program_name_ = name; }
+
+    std::string get_program_name() const { return program_name_; }
+
+    void set_description(const std::string& description) { description_ = description; }
+
+    std::string get_description() const { return description_; }
+
+    void set_version(const std::string& version) { version_ = version; }
+
+    std::string get_version() const { return version_; }
+
+    void footnote(const std::string& note) { note_ = note; }
+
+    bool is_deprecated() const
+    {
+        const auto& arguments = registry_.order();
+        return std::any_of(arguments.begin(), arguments.end(), [](const detail::ArgumentBase* argument) {
+            return argument->deprecated;
+        });
     }
 
     /// Parses command-line arguments.
@@ -1470,7 +1639,11 @@ class ArgumentParser
 #endif
     bool parse_args(int argc, char* const argv[])
     {
-        switch (parse_command_line(argc, argv))
+        detail::validate_argv(argc, argv);
+        if (program_name_.empty())
+            program_name_ = argv[0];
+
+        switch (detail::OptionParser(argc, argv, registry_).parse())
         {
             case ParseResult::Success:
                 return true;
@@ -1487,46 +1660,14 @@ class ArgumentParser
         throw std::logic_error("Unhandled parse result");
     }
 
-  private:
-    ParseResult parse_command_line(int argc, char* const argv[])
-    {
-        detail::validate_argv(argc, argv);
-        if (program_name_.empty())
-            program_name_ = argv[0];
-
-        for (auto& pair : arguments_)
-            pair.second->reset();
-
-        if (argc < 2 && !has_required_arguments() && has_help_option())
-            return ParseResult::HelpRequested;
-
-        const auto parsed = detail::OptionParser(argc, argv, arguments_, short_to_long_).parse();
-        if (parsed.result != ParseResult::Success)
-            return parsed.result;
-
-        detail::validate_positional_count(arguments_, positionals_, parsed.positional_values);
-        detail::parse_positionals(arguments_, positionals_, parsed.positional_values);
-        detail::validate_required_arguments(arguments_);
-        return ParseResult::Success;
-    }
-
-  public:
     void print_help(std::ostream& out = std::cout) const
     {
-        detail::StreamStateGuard stream_state(out);
+        detail::StreamFormatGuard stream_format(out);
         out << program_name_ << ": " << description_ << "\n";
         if (!version_.empty())
             out << "Version: " << version_ << "\n";
         out << "Usage: " << program_name_ << " [options]";
-        for (const auto& name : positionals_)
-        {
-            const bool variadic = arguments_.count(name) && arguments_.at(name)->is_variadic;
-            const bool required = arguments_.at(name)->required;
-            out << (required ? " <" : " [") << name << (variadic ? "..." : "")
-                      << (required ? ">" : "]");
-        }
-        out << "\n\n";
-        print_argument_sections(out);
+        detail::HelpFormatter(registry_).print_arguments(out);
         if (!note_.empty())
         {
             out << note_ << "\n\n";
@@ -1535,209 +1676,14 @@ class ArgumentParser
 
     void print_version(std::ostream& out = std::cout) const
     {
-        detail::StreamStateGuard stream_state(out);
+        detail::StreamFormatGuard stream_format(out);
         out << program_name_ << " " << version_ << "\n";
     }
 
-    bool exists(const std::string& name) const { return arguments_.find(name) != arguments_.end(); }
-
-    bool exists(const char short_opt) const
-    {
-        if (short_opt == '\0')
-        {
-            return false;
-        }
-        return short_to_long_.find(short_opt) != short_to_long_.end();
-    }
-
-    void set_program_name(const std::string& name) { program_name_ = name; }
-
-    std::string get_program_name() const { return program_name_; }
-
-    void set_description(const std::string& description) { description_ = description; }
-
-    std::string get_description() const { return description_; }
-
-    void set_version(const std::string& version) { version_ = version; }
-
-    std::string get_version() const { return version_; }
-
-    bool deprecate(const std::string& long_opt)
-    {
-        auto it = arguments_.find(long_opt);
-        if (it != arguments_.end())
-        {
-            detail::deprecate_argument(*it->second, positionals_);
-            return true;
-        }
-        return false;
-    }
-
-    bool deprecate(char short_opt)
-    {
-        auto it = short_to_long_.find(short_opt);
-        if (it == short_to_long_.end())
-            return false;
-        return deprecate(it->second);
-    }
-
-    bool is_deprecated() const
-    {
-        for (const auto& pair : arguments_)
-        {
-            if (pair.second->deprecated)
-                return true;
-        }
-        return false;
-    }
-
-    void footnote(const std::string& note) { note_ = note; }
-
   private:
-    bool has_required_arguments() const
-    {
-        for (const auto& pair : arguments_)
-        {
-            if (pair.second->required)
-            {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    bool has_help_option() const
-    {
-        for (const auto& pair : arguments_)
-        {
-            if (pair.second->is_helparg)
-                return true;
-        }
-        return false;
-    }
-
-    // Single-pass help printer: emits Required section then Optional section
-    void print_argument_sections(std::ostream& out) const
-    {
-        const auto display_order = detail::argument_display_order(arguments_, order_);
-
-        // Compute column widths across all non-positional arguments (one pass)
-        size_t opt_w = 0, type_w = 0;
-        for (const auto& name : display_order)
-        {
-            const ArgumentBase* arg = arguments_.at(name).get();
-            if (detail::is_positional_type(arg->arg_type))
-                continue;
-            opt_w = std::max(opt_w, arg->long_opt.length());
-            std::string type_label = arg->label_type();
-            type_w = std::max(type_w, type_label.length());
-        }
-
-        // Emit each section using the pre-built display_order
-        for (int pass = 0; pass < 2; ++pass)
-        {
-            bool show_required = (pass == 0);
-            const char* section_title = show_required ? "Required arguments" : "Optional arguments";
-
-            // Check if this section has any entries
-            bool has_any = false;
-            for (const auto& name : display_order)
-            {
-                const ArgumentBase* arg = arguments_.at(name).get();
-                if (!detail::is_positional_type(arg->arg_type) && arg->required == show_required)
-                {
-                    has_any = true;
-                    break;
-                }
-            }
-            if (!has_any)
-            {
-                continue;
-            }
-
-            out << section_title << ":\n";
-            for (const auto& name : display_order)
-            {
-                const ArgumentBase* arg = arguments_.at(name).get();
-                if (detail::is_positional_type(arg->arg_type) || arg->required != show_required)
-                    continue;
-
-                out << "  ";
-                if (arg->short_opt != '\0')
-                    out << "-" << arg->short_opt << ", ";
-                else
-                    out << "    ";
-
-                out << "--" << std::setw(detail::stream_width(opt_w)) << std::left << arg->long_opt << "    ";
-                out << std::setw(detail::stream_width(type_w)) << std::left << arg->label_type() << "    ";
-
-                detail::print_argument_description(out, *arg);
-
-                out << "\n";
-            }
-            out << "\n";
-        }
-
-        if (!positionals_.empty())
-        {
-            size_t name_width = 0;
-            size_t type_width = 0;
-            for (const auto& name : positionals_)
-            {
-                const ArgumentBase* argument = arguments_.at(name).get();
-                name_width = std::max(name_width, name.length() + (argument->is_variadic ? 3U : 0U));
-                type_width = std::max(type_width, argument->display_type().length());
-            }
-
-            out << "Positional arguments:\n";
-            for (const auto& name : positionals_)
-            {
-                const ArgumentBase* argument = arguments_.at(name).get();
-                const std::string display_name = name + (argument->is_variadic ? "..." : "");
-                out << "  " << std::setw(detail::stream_width(name_width)) << std::left << display_name << "    "
-                    << std::setw(detail::stream_width(type_width)) << std::left << argument->display_type() << "    ";
-                detail::print_argument_description(out, *argument);
-                out << "\n";
-            }
-            out << "\n";
-        }
-    }
-
-    template <typename T>
-    void register_argument(std::unique_ptr<ArgumentBase> arg, const char short_opt, const std::string& long_opt,
-                           ArgType type, const std::string& help, const Expected<T>& expected, bool required = false,
-                           bool is_help_option = false, bool is_repeatable = false)
-    {
-        detail::validate_argument_format(short_opt, long_opt, type);
-        detail::validate_short_option_compatibility(short_opt, long_opt, type);
-        detail::validate_argument_availability(arguments_, short_to_long_, short_opt, long_opt);
-        if (type == ArgType::Flag && required)
-            throw std::runtime_error("Flag argument '--" + long_opt + "' cannot be required.");
-
-        const bool is_positional = detail::is_positional_type(type);
-        if (is_positional)
-            detail::validate_positional_order(arguments_, positionals_, long_opt, required);
-
-        detail::validate_argument_type<T>(*arg, long_opt, type, is_repeatable);
-
-        arg->short_opt = short_opt;
-        arg->long_opt = long_opt;
-        arg->help = help;
-        arg->arg_type = type;
-        arg->required = required;
-        arg->has_default = expected.has_value();
-        arg->was_parsed = false;
-        arg->is_helparg = is_help_option;
-        arg->is_repeatable = is_repeatable;
-        detail::insert_argument(arguments_, short_to_long_, order_, positionals_, std::move(arg));
-    }
-
+    detail::ArgumentRegistry registry_;
     std::string program_name_;
     std::string description_;
     std::string version_;
     std::string note_;
-    std::unordered_map<std::string, std::unique_ptr<ArgumentBase>> arguments_;
-    std::unordered_map<char, std::string> short_to_long_;  // short opt -> long opt index
-    std::vector<std::string> order_;
-    std::vector<std::string> positionals_;
 };

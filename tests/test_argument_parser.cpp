@@ -1,9 +1,12 @@
 #include "ArgumentParser.h"
 #include <gtest/gtest.h>
+#include <deque>
+#include <list>
 #include <locale>
 #include <new>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -338,6 +341,26 @@ TEST(Optional, AcceptsTypedZeroAndParsesBooleanTextDefaults)
     ASSERT_TRUE(p.parse_args(args.argc(), args.argv()));
     EXPECT_DOUBLE_EQ(p.get<double>("threshold"), 0.0);
     EXPECT_FALSE(p.get<bool>("enabled"));
+}
+
+TEST(Expected, RejectsNullTextAndPreservesEmptyStrings)
+{
+    const char* text = nullptr;
+    EXPECT_THROW((void)Expected<bool>(text), std::runtime_error);
+    EXPECT_THROW((void)Expected<std::string>(text), std::runtime_error);
+    EXPECT_EQ(Expected<std::string>("").get(), "");
+}
+
+TEST(Expected, SupportsExplicitTextConstructorsWithoutStreamExtraction)
+{
+    struct Label
+    {
+        explicit Label(const char* text) : name(text) {}
+        std::string name;
+    };
+
+    const Expected<Label> label = "false";
+    EXPECT_EQ(label.get().name, "false");
 }
 
 TEST(Required, MissingThrowsWithoutPrintingHelp)
@@ -1166,7 +1189,26 @@ TEST(ParseEdgeCases, StreamExtractionPropagatesAllocationFailure)
     EXPECT_THROW((void)detail::parse_value<StreamNumber>("7"), std::bad_alloc);
 }
 
-TEST(ParseEdgeCases, MissingNumericValueBeforeRegisteredOption)
+TEST(ParseEdgeCases, MissingValueAtEndOfCommandLine)
+{
+    ArgumentParser p("prog", "test");
+    p.add_optional<int>('p', "port", "port", 80);
+    for (const std::string option : {"--port", "-p"})
+    {
+        Args args({"prog", option});
+        try
+        {
+            (void)p.parse_args(args.argc(), args.argv());
+            FAIL() << "Expected missing option value";
+        }
+        catch (const std::runtime_error& error)
+        {
+            EXPECT_EQ(std::string(error.what()), "Argument " + option + " requires a value");
+        }
+    }
+}
+
+TEST(ParseEdgeCases, RegisteredOptionIsParsedAsNumericInput)
 {
     ArgumentParser p("prog", "test");
     p.add_optional<int>('p', "port", "port", 80);
@@ -1175,11 +1217,11 @@ TEST(ParseEdgeCases, MissingNumericValueBeforeRegisteredOption)
     try
     {
         (void)p.parse_args(a.argc(), a.argv());
-        FAIL() << "Expected missing value failure";
+        FAIL() << "Expected invalid integer value";
     }
     catch (const std::runtime_error& error)
     {
-        EXPECT_EQ(std::string(error.what()), "Argument '--port' requires a value before '--verbose'.");
+        EXPECT_EQ(std::string(error.what()), "Invalid value '--verbose' for argument '--port': expected int.");
     }
 }
 
@@ -1210,23 +1252,18 @@ TEST(ParseEdgeCases, HelpLikeValueIsNotSpecial)
     EXPECT_EQ(p.get<std::string>("output"), "--help");
 }
 
-TEST(ParseEdgeCases, PreservesOptionTerminatorWhenExpectingString)
+TEST(ParseEdgeCases, DoubleDashIsAValueWhenExpected)
 {
     ArgumentParser p("prog", "test");
     p.add_optional<std::string>("output", "output");
     p.add_flag('v', "verbose", "verbose");
     p.add_positional_variadic<std::string>("files", "input files");
 
-    Args missing({"prog", "--output", "--", "--verbose", "reads.bam"});
-    try
-    {
-        (void)p.parse_args(missing.argc(), missing.argv());
-        FAIL() << "Expected missing value failure";
-    }
-    catch (const std::runtime_error& error)
-    {
-        EXPECT_NE(std::string(error.what()).find("requires a value"), std::string::npos);
-    }
+    Args separate({"prog", "--output", "--", "--verbose", "reads.bam"});
+    ASSERT_TRUE(p.parse_args(separate.argc(), separate.argv()));
+    EXPECT_EQ(p.get<std::string>("output"), "--");
+    EXPECT_TRUE(p.get<bool>("verbose"));
+    EXPECT_EQ(p.get<std::vector<std::string>>("files"), (std::vector<std::string>{"reads.bam"}));
 
     Args literal({"prog", "--output=--", "--", "--verbose", "reads.bam"});
     ASSERT_TRUE(p.parse_args(literal.argc(), literal.argv()));
@@ -1308,7 +1345,7 @@ TEST(Registration, RejectsConstraintsWithoutAllowedValues)
     EXPECT_NO_THROW((p.add_optional<int, Range<int>>("score", "score", Expected<int>(), Range<int>(3, 3))));
 }
 
-TEST(Registration, FloatingConstraintsRequireAnAvailableFiniteValue)
+TEST(Registration, ChoicesRejectNonfiniteValuesAndRangesAllowInfiniteBounds)
 {
     ArgumentParser p("prog", "test");
     const double infinity = std::numeric_limits<double>::infinity();
@@ -1329,7 +1366,14 @@ TEST(Registration, FloatingConstraintsRequireAnAvailableFiniteValue)
                                                        Range<double>(highest, infinity, BoundType::LeftOpen))),
                  std::runtime_error);
 
-    p.add_optional<double, Choices<double>>("mixed", "choice", {}, Choices<double>{{nan, 1.0}});
+    for (double invalid : {nan, infinity, -infinity})
+    {
+        EXPECT_THROW((p.add_optional<double, Choices<double>>("mixed", "choice", 1.0,
+                                                              Choices<double>{{1.0, invalid}})),
+                     std::runtime_error);
+        EXPECT_FALSE(p.exists("mixed"));
+    }
+    p.add_optional<double, Choices<double>>("mixed", "choice", {}, Choices<double>{{0.0, 1.0}});
     p.add_optional<double, Range<double>>("positive", "range", {}, Range<double>(0.0, infinity));
     p.add_optional<double, Range<double>>("lowest", "range", {},
                                           Range<double>(-infinity, lowest, BoundType::LeftOpen));
@@ -1467,6 +1511,120 @@ TEST(Parse, DuplicateFlagThrows)
     p.add_flag('v', "verbose", "verbose");
     Args a({"prog", "-v", "--verbose"});
     EXPECT_THROW((void)p.parse_args(a.argc(), a.argv()), std::runtime_error);
+}
+
+TEST(Registration, IndexesSurviveGrowthAndParserMoves)
+{
+    ArgumentParser source;
+    source.add_flag('v', "verbose", "verbose");
+    source.add_positional<int>("count", "count", true);
+    for (int i = 0; i < 256; ++i)
+        source.add_optional<int>("option" + std::to_string(i), "value", i);
+
+    ArgumentParser moved(std::move(source));
+    ArgumentParser parser;
+    parser.add_flag("old", "old");
+    parser = std::move(moved);
+    EXPECT_FALSE(parser.exists("old"));
+
+    Args first({"tool", "-v", "3"});
+    ASSERT_TRUE(parser.parse_args(first.argc(), first.argv()));
+    EXPECT_TRUE(parser.get<bool>('v'));
+    EXPECT_EQ(parser.get<int>("count"), 3);
+    EXPECT_EQ(parser.get<int>("option255"), 255);
+
+    Args second({"tool", "4"});
+    ASSERT_TRUE(parser.parse_args(second.argc(), second.argv()));
+    EXPECT_FALSE(parser.get<bool>("verbose"));
+    EXPECT_EQ(parser.get<int>("count"), 4);
+}
+
+TEST(Registration, HelpMustBeAFlag)
+{
+    ArgumentParser parser;
+    EXPECT_THROW(parser.add_argument<int>('n', "number", ArgType::Option, "number",
+                                          Expected<int>(), false, true), std::runtime_error);
+    EXPECT_FALSE(parser.exists("number"));
+    EXPECT_NO_THROW(parser.add_required<int>('n', "number", "number"));
+}
+
+TEST(Registration, PositionalDefaultUsesRegisteredName)
+{
+    ArgumentParser parser;
+    try
+    {
+        parser.add_argument<int, Range<int>>('\0', "count", ArgType::Positional, "count", 3, Range<int>(0, 1));
+        FAIL() << "Invalid positional default accepted";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_STREQ(error.what(), "Invalid default value '3' for argument 'count': expected int in range [0, 1].");
+    }
+}
+
+TEST(Parse, ByteIntegersUseNumericValuesAndRejectOverflow)
+{
+    ArgumentParser parser;
+    parser.add_optional<unsigned char>("count", "count");
+    parser.add_optional<signed char>("offset", "offset");
+    Args valid({"tool", "--count=9", "--offset=-12"});
+    ASSERT_TRUE(parser.parse_args(valid.argc(), valid.argv()));
+    EXPECT_EQ(parser.get<unsigned char>("count"), 9);
+    EXPECT_EQ(parser.get<signed char>("offset"), -12);
+
+    Args limits({"tool", "--count=255", "--offset=-128"});
+    ASSERT_TRUE(parser.parse_args(limits.argc(), limits.argv()));
+    EXPECT_EQ(parser.get<unsigned char>("count"), 255);
+    EXPECT_EQ(parser.get<signed char>("offset"), -128);
+    EXPECT_EQ(detail::parse_value<signed char>("127"), 127);
+    EXPECT_EQ(detail::parse_value<char>("9"), '9');
+
+    for (const auto* value : {"--count=-1", "--count=-0", "--count=256", "--offset=128", "--offset=-129"})
+    {
+        Args invalid({"tool", value});
+        EXPECT_THROW((void)parser.parse_args(invalid.argc(), invalid.argv()), std::runtime_error);
+    }
+}
+
+TEST(Repeatable, RegisteredSequenceTypesSupportParsingAndHelp)
+{
+    ArgumentParser parser;
+    using Numbers = std::deque<int>;
+    using Fields = std::list<std::string>;
+    parser.add_argument<Numbers>('n', "number", ArgType::Option, "numbers", Numbers{1}, false, false, true);
+    parser.add_argument<Fields>('f', "field", ArgType::Option, "fields", Fields{}, false, false, true);
+    parser.add_flag("verbose", "verbose");
+    Args args({"tool", "-n2", "--number=3", "-f", "--verbose", "-f", "name"});
+    ASSERT_TRUE(parser.parse_args(args.argc(), args.argv()));
+    EXPECT_EQ(parser.get<Numbers>("number"), (Numbers{1, 2, 3}));
+    EXPECT_EQ(parser.get<Fields>("field"), (Fields{"--verbose", "name"}));
+    EXPECT_FALSE(parser.was_set("verbose"));
+    std::ostringstream help;
+    parser.print_help(help);
+    EXPECT_NE(help.str().find("int[]"), std::string::npos);
+    EXPECT_NE(help.str().find("string[]"), std::string::npos);
+    EXPECT_NE(help.str().find("(default: 1)"), std::string::npos);
+}
+
+TEST(Constraints, CustomDescriptionIsNotParsedAsBuiltinSyntax)
+{
+    struct Positive
+    {
+        bool check(int value) const { return value > 0; }
+        std::string desc() const { return " Range: positive"; }
+    };
+    ArgumentParser parser;
+    parser.add_optional<int, Positive>("count", "count", 1, Positive{});
+    Args args({"tool", "--count=-1"});
+    try
+    {
+        (void)parser.parse_args(args.argc(), args.argv());
+        FAIL() << "Invalid value accepted";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_STREQ(error.what(), "Invalid value '-1' for argument '--count': expected int satisfying Range: positive.");
+    }
 }
 
 int main(int argc, char **argv)
